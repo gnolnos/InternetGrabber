@@ -366,9 +366,10 @@ minimum for splitting, the wait between restarts, the halving policy after a
 
 ### Run this pass
 
-`cargo test` — 9 unit tests over the recovered rules (category IDs, `scheme://host`
+`cargo test` — 10 unit tests over the recovered rules (category IDs, `scheme://host`
 keys, scheme numbers, learned caps, the two speed-limiter storage rules, the 30/
-300 s wait, the schedule-file format) — all pass.
+300 s wait, the schedule-file format, and a real write/read of `q_1.dt` on disk)
+— all pass.
 
 A range-capable local server (`--busy N` answers 429 to the first N range
 requests), 64 MiB random file, source SHA-256

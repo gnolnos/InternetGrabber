@@ -891,4 +891,24 @@ mod tests {
         // Anything that is not a number is dropped, like a failed sscanf.
         assert_eq!(parse_dt_text("4  x 5"), vec![4, 5]);
     }
+
+    #[test]
+    fn queue_schedule_files_round_trip_through_disk() {
+        let dir = std::env::temp_dir().join(format!("ig-q-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        std::env::set_var("APPDATA", &dir);
+        let mut cfg = Config::default();
+        cfg.scheduler.set_day_numbers(&[0, 4]);
+        cfg.write_queue_schedules();
+        let file = dir.join("InternetGrabber").join("Scheduler").join("q_1.dt");
+        assert!(file.exists());
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap().trim(),
+            "0 4"
+        );
+        assert_eq!(cfg.read_queue_schedule(1), Some(vec![0, 4]));
+        let mut back = Scheduler::default();
+        back.set_day_numbers(&cfg.read_queue_schedule(1).unwrap());
+        assert_eq!(back.days, cfg.scheduler.days);
+    }
 }
