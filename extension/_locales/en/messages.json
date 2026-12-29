@@ -1,0 +1,9 @@
+{
+  "description": { "message": "Sends downloads from the browser to the InternetGrabber program on this computer." },
+  "download_this": { "message": "Download with InternetGrabber" },
+  "download_selected": { "message": "Download selected links with InternetGrabber" },
+  "download_all": { "message": "Download all links with InternetGrabber" },
+  "take_downloads": { "message": "Take over downloads" },
+  "connected": { "message": "Connected to the program." },
+  "not_connected": { "message": "The program wasn't found. Open InternetGrabber once, then try again." }
+}

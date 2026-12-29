@@ -1,680 +1,1029 @@
-// The download engine: ask the server for the file, cut it into byte ranges,
-// transfer them in parallel and pick up where it left off after a stop.
+// The transfer: open the file on the server, let several connections fill
+// different parts of it at once, and hand a finished connection half of the
+// largest part that is still missing.
 //
-// Every rule implemented here has its source recorded in app/MECHANICS.md.
+// The numbers here come from app/MECHANICS.md. This file shares nothing with
+// the window except `Run`.
 
-use crate::model::{Config, Item, PartMeta, Segment, Status};
+use crate::model::{clean_name, extension, numbered_name, part_path, percent_decode, Item, Segment};
+use base64::Engine as _;
+use std::fs::File;
 use std::io::Read;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant};
 
-pub const CHUNK: usize = 64 * 1024;
-/// Below this size, cutting the file costs more than it saves.
-pub const MIN_SPLIT: u64 = 256 * 1024;
-const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) InternetGrabber/1.0";
-const ACCEPT: &str = "*/*";
+/// One connection per this many missing bytes.
+pub const BYTES_PER_CONNECTION: u64 = 0x2800;
+/// Never more than this many connections for one file.
+pub const CONNECTION_CEILING: u32 = 32;
+/// A missing part smaller than this isn't shared out.
+pub const MIN_SPLIT: u64 = 0x5b43;
+/// Bytes per read; this rebuild's own choice.
+const CHUNK: usize = 64 * 1024;
+/// End of a part whose size the server didn't tell.
+const OPEN_END: u64 = u64::MAX - 1;
 
-/// Writes `buf` at `offset` without moving a shared file cursor.
-/// On failure it reports how many bytes did land, so the caller can trim the
-/// half-written tail instead of trusting it.
-fn write_at(file: &std::fs::File, buf: &[u8], offset: u64) -> std::io::Result<usize> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::FileExt;
-        let mut written = 0usize;
-        while written < buf.len() {
-            match file.seek_write(&buf[written..], offset + written as u64) {
-                Ok(0) => {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::WriteZero,
-                        format!("no bytes written after {}", written),
-                    ))
-                }
-                Ok(n) => written += n,
-                Err(e) => {
-                    if written == 0 {
-                        return Err(e);
-                    }
-                    return Err(std::io::Error::new(
-                        e.kind(),
-                        format!("{} (after {} of {} bytes)", e, written, buf.len()),
-                    ));
-                }
+/// How many connections a file with `missing` bytes gets.
+pub fn connections_for_size(missing: u64, wanted: u32) -> u32 {
+    if missing <= BYTES_PER_CONNECTION {
+        return 1;
+    }
+    let by_size = (missing / BYTES_PER_CONNECTION).min(CONNECTION_CEILING as u64) as u32;
+    by_size.min(wanted).clamp(1, CONNECTION_CEILING)
+}
+
+// ---------------------------------------------------------------------------
+// What a transfer needs, and what it reports
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+pub struct Net {
+    pub user_agent: String,
+    pub proxy: Option<String>,
+    pub connect_timeout: u64,
+    pub idle_timeout: u64,
+    pub retries: u32,
+}
+
+#[derive(Clone)]
+pub struct Job {
+    pub url: String,
+    pub folder: PathBuf,
+    pub file_name: String,
+    pub login: String,
+    pub password: String,
+    pub referer: String,
+    pub cookie: String,
+    pub net: Net,
+    pub connections: u32,
+    pub segments: Vec<Segment>,
+    pub total: u64,
+    pub etag: String,
+    pub last_modified: String,
+    pub overwrite: bool,
+    pub server_date: bool,
+    /// Only download again when the server has a newer file.
+    pub only_if_changed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Outcome {
+    Complete { file_name: String },
+    Unchanged,
+    Failed(String),
+}
+
+#[derive(Clone, Default)]
+pub struct Conn {
+    pub info: &'static str,
+    pub downloaded: u64,
+}
+
+/// The live state of one transfer, shared by its threads and the window.
+#[derive(Default)]
+pub struct Run {
+    cancel: AtomicBool,
+    /// Held while a file is being touched, so nothing is written after a stop.
+    gate: RwLock<()>,
+    pub segments: Mutex<Vec<Segment>>,
+    pub conns: Mutex<Vec<Conn>>,
+    total: AtomicU64,
+    /// 0 unknown, 1 no, 2 yes.
+    resumable: AtomicUsize,
+    /// Bytes per second, 0 = no limit. The window changes it while running.
+    pub limit: AtomicU64,
+    next_slot: Mutex<Option<Instant>>,
+    remote: Mutex<(String, String)>,
+    outcome: Mutex<Option<Outcome>>,
+    alive: AtomicUsize,
+}
+
+impl Run {
+    /// Once this returns, this transfer never touches its files again, even if
+    /// one of its connections is still waiting for the server.
+    pub fn stop(&self) {
+        let _nobody_writes = self.gate.write().unwrap();
+        self.cancel.store(true, SeqCst);
+    }
+    /// Permission to touch the files, `None` after a stop.
+    fn pass(&self) -> Option<RwLockReadGuard<'_, ()>> {
+        let guard = self.gate.read().unwrap();
+        (!self.stopped()).then_some(guard)
+    }
+    fn stopped(&self) -> bool {
+        self.cancel.load(SeqCst)
+    }
+    pub fn done(&self) -> u64 {
+        self.segments.lock().unwrap().iter().map(|s| s.done).sum()
+    }
+    pub fn total(&self) -> u64 {
+        self.total.load(SeqCst)
+    }
+    pub fn resumable(&self) -> Option<bool> {
+        match self.resumable.load(SeqCst) {
+            0 => None,
+            n => Some(n == 2),
+        }
+    }
+    pub fn outcome(&self) -> Option<Outcome> {
+        self.outcome.lock().unwrap().clone()
+    }
+    pub fn copy_into(&self, item: &mut Item) {
+        item.segments = self.segments.lock().unwrap().clone();
+        item.segments.iter_mut().for_each(|s| s.owner = None);
+        if self.resumable().is_some() {
+            item.resumable = self.resumable();
+            item.total = self.total();
+            (item.etag, item.last_modified) = self.remote.lock().unwrap().clone();
+        }
+    }
+    /// A transfer that only looks busy, for pictures of the window.
+    pub fn sample(total: u64, segments: Vec<Segment>) -> Arc<Run> {
+        let run = Run::default();
+        run.total.store(total, SeqCst);
+        run.resumable.store(2, SeqCst);
+        *run.conns.lock().unwrap() = segments
+            .iter()
+            .map(|s| Conn { info: "Receiving data...", downloaded: s.done })
+            .collect();
+        *run.segments.lock().unwrap() = segments;
+        Arc::new(run)
+    }
+    fn info(&self, conn: usize, info: &'static str) {
+        if let Some(c) = self.conns.lock().unwrap().get_mut(conn) {
+            c.info = info;
+        }
+    }
+    /// Sleeps in short steps so Pause works at once. False when stopped.
+    fn sleep(&self, mut left: Duration) -> bool {
+        while !left.is_zero() {
+            if self.stopped() {
+                return false;
             }
+            let step = left.min(Duration::from_millis(50));
+            std::thread::sleep(step);
+            left -= step;
         }
-        Ok(written)
+        !self.stopped()
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::FileExt;
-        file.write_at(buf, offset)
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Speed limiter, shared by every connection of every file
-// ---------------------------------------------------------------------------
-
-pub struct SpeedLimiter {
-    pub limit: AtomicU64, // bytes per second, 0 = no limit
-    state: Mutex<(Instant, f64)>,
-}
-
-impl SpeedLimiter {
-    pub fn new() -> Self {
-        Self {
-            limit: AtomicU64::new(0),
-            state: Mutex::new((Instant::now(), 0.0)),
-        }
-    }
-
-    pub fn set_limit(&self, bps: u64) {
-        self.limit.store(bps, Ordering::Relaxed);
-    }
-
-    /// Blocks long enough to keep the global rate under the limit.
-    pub fn throttle(&self, bytes: usize) {
-        let limit = self.limit.load(Ordering::Relaxed);
-        if limit == 0 || bytes == 0 {
+    /// Keeps all connections of this file together under its speed limit.
+    fn throttle(&self, bytes: usize) {
+        let limit = self.limit.load(SeqCst);
+        if limit == 0 {
             return;
         }
         let wait = {
-            let mut st = self.state.lock().unwrap();
-            let (last, tokens) = &mut *st;
+            let mut slot = self.next_slot.lock().unwrap();
             let now = Instant::now();
-            let elapsed = now.duration_since(*last).as_secs_f64();
-            *last = now;
-            *tokens = (*tokens + elapsed * limit as f64).min(limit as f64);
-            *tokens -= bytes as f64;
-            if *tokens < 0.0 {
-                (-*tokens / limit as f64).min(0.5)
-            } else {
-                0.0
-            }
+            let from = slot.map_or(now, |t| t.max(now));
+            let until = from + Duration::from_secs_f64(bytes as f64 / limit as f64);
+            *slot = Some(until);
+            until - now
         };
-        if wait > 0.0 {
-            std::thread::sleep(Duration::from_secs_f64(wait));
-        }
+        self.sleep(wait);
     }
 }
 
+pub fn start(job: Job, limit: u64, wake: impl Fn() + Send + 'static) -> Arc<Run> {
+    let run = Arc::new(Run::default());
+    run.limit.store(limit, SeqCst);
+    run.total.store(job.total, SeqCst);
+    *run.segments.lock().unwrap() = job.segments.clone();
+    let shared = run.clone();
+    std::thread::spawn(move || {
+        let result = transfer(&job, &shared);
+        let outcome = match result {
+            Ok(o) => o,
+            Err(e) => Outcome::Failed(e),
+        };
+        shared.outcome.lock().unwrap().get_or_insert(outcome);
+        wake();
+    });
+    run
+}
+
 // ---------------------------------------------------------------------------
-// Start and stop
+// Asking the server
 // ---------------------------------------------------------------------------
 
-/// Starts, or resumes, one item on its own thread. Returns immediately.
-pub fn start(item: Arc<Item>, cfg: Config, limiter: Arc<SpeedLimiter>) {
-    item.shared.cancel.store(false, Ordering::SeqCst);
-    item.set_status(Status::Connecting);
-    *item.shared.error.lock().unwrap() = None;
-    std::thread::spawn(move || {
-        match run(&item, &cfg, &limiter) {
-            Ok(()) => {
-                item.shared.connections.store(0, Ordering::Relaxed);
-                item.shared.rate_bps.store(0, Ordering::Relaxed);
-                item.set_status(Status::Complete);
+struct Opened {
+    reader: Box<dyn Read + Send + Sync>,
+    partial: bool,
+    total: u64,
+    etag: String,
+    last_modified: String,
+    name: String,
+}
+
+struct Refused {
+    text: String,
+    status: u16,
+}
+
+impl Refused {
+    /// Worth another try after a moment.
+    fn passing(&self) -> bool {
+        self.status == 0 || self.status == 408 || self.status == 429 || self.status >= 500
+    }
+}
+
+fn agent(net: &Net) -> Result<ureq::Agent, String> {
+    let mut b = ureq::AgentBuilder::new()
+        .user_agent(&net.user_agent)
+        .timeout_connect(Duration::from_secs(net.connect_timeout.max(1)))
+        .timeout_read(Duration::from_secs(net.idle_timeout.max(1)))
+        .redirects(10)
+        .redirect_auth_headers(ureq::RedirectAuthHeaders::SameHost);
+    if let Some(p) = &net.proxy {
+        b = b.proxy(ureq::Proxy::new(p).map_err(|e| format!("Proxy: {e}"))?);
+    }
+    Ok(b.build())
+}
+
+fn request(agent: &ureq::Agent, job: &Job, range: Option<(u64, u64)>) -> Result<Opened, Refused> {
+    let mut req = agent
+        .get(&job.url)
+        .set("Accept", "*/*")
+        .set("Accept-Encoding", "identity");
+    if let Some((from, to)) = range {
+        let value = if to >= OPEN_END { format!("bytes={from}-") } else { format!("bytes={from}-{to}") };
+        req = req.set("Range", &value);
+    }
+    if !job.referer.is_empty() {
+        req = req.set("Referer", &job.referer);
+    }
+    if !job.cookie.is_empty() {
+        req = req.set("Cookie", &job.cookie);
+    }
+    if !job.login.is_empty() {
+        let pair = base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", job.login, job.password));
+        req = req.set("Authorization", &format!("Basic {pair}"));
+    }
+    let resp = req.call().map_err(|e| match e {
+        ureq::Error::Status(code, r) => Refused {
+            text: match code {
+                401 | 407 => "The server asks for a login and password (401)".into(),
+                403 => "The server refused access to this file (403)".into(),
+                404 | 410 => format!("The file was not found on the server ({code})"),
+                _ => format!("The server answered {code} {}", r.status_text()),
+            },
+            status: code,
+        },
+        ureq::Error::Transport(t) => Refused {
+            text: format!("Cannot connect: {t}"),
+            status: 0,
+        },
+    })?;
+
+    let partial = resp.status() == 206;
+    let header = |n: &str| resp.header(n).unwrap_or("").trim().to_string();
+    let total = if partial {
+        header("content-range").rsplit('/').next().and_then(|t| t.parse().ok()).unwrap_or(0)
+    } else {
+        header("content-length").parse().unwrap_or(0)
+    };
+    let mut name = disposition_name(&header("content-disposition"))
+        .unwrap_or_else(|| crate::model::name_from_url(resp.get_url()));
+    if extension(&name).is_empty() && resp.content_type() == "text/html" {
+        name.push_str(".html");
+    }
+    Ok(Opened {
+        partial,
+        total,
+        etag: header("etag"),
+        last_modified: header("last-modified"),
+        name,
+        reader: resp.into_reader(),
+    })
+}
+
+/// `filename*=UTF-8''…` first, then `filename="…"`.
+pub fn disposition_name(value: &str) -> Option<String> {
+    let mut plain = None;
+    for part in value.split(';').skip(1) {
+        let Some((key, val)) = part.split_once('=') else { continue };
+        let val = val.trim().trim_matches('"');
+        match key.trim().to_ascii_lowercase().as_str() {
+            "filename*" => {
+                let encoded = val.rsplit('\'').next().unwrap_or(val);
+                return Some(clean_name(&percent_decode(encoded)));
             }
-            Err(Abort::Stopped) => {
-                item.shared.connections.store(0, Ordering::Relaxed);
-                item.shared.rate_bps.store(0, Ordering::Relaxed);
-                item.set_status(Status::Stopped);
+            "filename" if !val.is_empty() => plain = Some(clean_name(val)),
+            _ => {}
+        }
+    }
+    plain
+}
+
+/// The first request for a file. Servers that can't do ranges, and empty
+/// files (which answer 416), get asked again without one.
+fn open_first(agent: &ureq::Agent, job: &Job, from: u64) -> Result<Opened, Refused> {
+    match request(agent, job, Some((from, OPEN_END))) {
+        Err(r) if r.status == 416 => request(agent, job, None),
+        other => other,
+    }
+}
+
+pub struct Found {
+    pub name: String,
+    pub total: u64,
+    pub resumable: bool,
+}
+
+/// Looks at a link without downloading it, for the file information window.
+pub fn look_up(job: &Job) -> Result<Found, String> {
+    let agent = agent(&job.net)?;
+    let o = open_first(&agent, job, 0).map_err(|r| r.text)?;
+    Ok(Found { name: o.name, total: o.total, resumable: o.partial })
+}
+
+// ---------------------------------------------------------------------------
+// The transfer
+// ---------------------------------------------------------------------------
+
+struct Shared<'a> {
+    job: &'a Job,
+    run: &'a Run,
+    agent: &'a ureq::Agent,
+    file: &'a File,
+    splittable: bool,
+    fatal: Mutex<Option<String>>,
+    last_error: Mutex<String>,
+}
+
+fn transfer(job: &Job, run: &Run) -> Result<Outcome, String> {
+    std::fs::create_dir_all(&job.folder).map_err(|e| format!("Cannot create the folder: {e}"))?;
+    let agent = agent(&job.net)?;
+    let part = part_path(&job.folder, &job.file_name);
+    *run.conns.lock().unwrap() = vec![Conn { info: "Connecting...", downloaded: 0 }];
+
+    let mut have = part.exists() && job.total > 0 && !job.segments.is_empty() && !job.only_if_changed;
+    let mut tries = 0;
+    let first = loop {
+        if !have {
+            run.segments.lock().unwrap().clear();
+        }
+        let from = {
+            let segs = run.segments.lock().unwrap();
+            if have && segs.iter().all(|s| s.remaining() == 0) {
+                drop(segs);
+                return finish(job, run, &part);
             }
-            Err(Abort::Busy(msg)) | Err(Abort::Failed(msg)) => {
-                item.shared.connections.store(0, Ordering::Relaxed);
-                item.shared.rate_bps.store(0, Ordering::Relaxed);
-                *item.shared.error.lock().unwrap() = Some(msg);
-                item.set_status(Status::Failed);
+            segs.iter().find(|s| s.remaining() > 0).map_or(0, Segment::pos)
+        };
+        match open_first(&agent, job, from) {
+            Ok(o) => {
+                let same = o.total == job.total && o.etag == job.etag && o.last_modified == job.last_modified;
+                if job.only_if_changed && same && job.total > 0 {
+                    return Ok(Outcome::Unchanged);
+                }
+                if have && !(o.partial && same) {
+                    // The file changed on the server, or it can't resume:
+                    // download it from the beginning.
+                    have = false;
+                    if o.partial {
+                        continue;
+                    }
+                }
+                break o;
             }
+            Err(r) if r.passing() && tries < job.net.retries => {
+                tries += 1;
+                run.info(0, "Connecting...");
+                // The original restarts on the timer tick after the timeout
+                // check (0x5ad2e0), with no growing wait.
+                if !run.sleep(Duration::from_secs(1)) {
+                    return Err("Stopped".into());
+                }
+            }
+            Err(r) => return Err(r.text),
+        }
+    };
+
+    run.total.store(first.total, SeqCst);
+    run.resumable.store(if first.partial { 2 } else { 1 }, SeqCst);
+    *run.remote.lock().unwrap() = (first.etag.clone(), first.last_modified.clone());
+
+    let Some(pass) = run.pass() else { return Err("Stopped".into()) };
+    let file = if have {
+        std::fs::OpenOptions::new().write(true).open(&part)
+    } else {
+        File::create(&part)
+    }
+    .map_err(|e| format!("Cannot write to the folder: {e}"))?;
+    if !have {
+        let end = if first.total == 0 { OPEN_END } else { first.total - 1 };
+        *run.segments.lock().unwrap() = vec![Segment { start: 0, end, ..Default::default() }];
+        if first.total > 0 {
+            make_sparse(&file);
+            file.set_len(first.total).map_err(|e| format!("Not enough space for the file: {e}"))?;
+        }
+    }
+
+    drop(pass);
+
+    let shared = Shared {
+        job,
+        run,
+        agent: &agent,
+        file: &file,
+        splittable: first.partial && first.total > 0,
+        fatal: Mutex::new(None),
+        last_error: Mutex::new(String::new()),
+    };
+    let mut reader = Some(first.reader);
+    let mut idle_rounds = 0;
+    loop {
+        let before = run.done();
+        fill(&shared, reader.take());
+        if run.stopped() {
+            return Err("Stopped".into());
+        }
+        if let Some(text) = shared.fatal.lock().unwrap().take() {
+            return Err(text);
+        }
+        if run.segments.lock().unwrap().iter().all(|s| s.remaining() == 0) {
+            break;
+        }
+        // Something is still missing: every connection gave up on it.
+        idle_rounds = if run.done() > before { 0 } else { idle_rounds + 1 };
+        if idle_rounds >= job.net.retries.max(1) || !shared.splittable {
+            return Err(shared.last_error.lock().unwrap().clone());
+        }
+        run.sleep(Duration::from_secs(1 << idle_rounds.min(4)));
+    }
+    drop(file);
+    run.total.store(run.done(), SeqCst);
+    finish(job, run, &part)
+}
+
+/// Runs the connections until none of them has anything left to do.
+fn fill(shared: &Shared, first: Option<Box<dyn Read + Send + Sync>>) {
+    let run = shared.run;
+    let missing: u64 = {
+        let mut segs = run.segments.lock().unwrap();
+        segs.iter_mut().for_each(|s| s.owner = None);
+        segs.iter().map(Segment::remaining).sum()
+    };
+    let count = if shared.splittable { connections_for_size(missing, shared.job.connections) } else { 1 } as usize;
+    *run.conns.lock().unwrap() = vec![Conn { info: "Connecting...", downloaded: 0 }; count];
+    run.alive.store(count, SeqCst);
+    // The answer that is already open belongs to the first missing part.
+    let first = first.and_then(|r| claim(shared, 0).map(|i| (i, r)));
+    std::thread::scope(|scope| {
+        let mut first = first;
+        for conn in 0..count {
+            let opened = first.take();
+            scope.spawn(move || {
+                connection(shared, conn, opened);
+                run.info(conn, "Disconnect.");
+                run.alive.fetch_sub(1, SeqCst);
+            });
         }
     });
 }
 
-pub fn stop(item: &Item) {
-    item.shared.cancel.store(true, Ordering::SeqCst);
-}
-
-enum Abort {
-    Stopped,
-    Failed(String),
-    /// The server asked for fewer connections (HTTP 429).
-    Busy(String),
-}
-
-// ---------------------------------------------------------------------------
-// The item thread
-// ---------------------------------------------------------------------------
-
-/// Seconds of silence a connection tolerates, straight from the original's
-/// state machine — FUN_00595410 (0x595410) line 469 and FUN_005ad2e0
-/// (0x5ad2e0) case 6 use the same expression:
-///
-/// ```text
-/// ((-(uint)(*(int *)(conn + 0x14c) != 2) & 0xfffffef2) + 300)
-/// ```
-///
-/// The mask is -270, so the wait is 300 s while the connection sits in state 2
-/// (waiting for the server's answer) and 30 s in every other state, which is
-/// the same 0x1e the plain `if (iVar10 < 0x1e)` comparisons test on those paths.
-pub fn wait_seconds(state_two: bool) -> u64 {
-    let adjust: i64 = if state_two { 0 } else { 0xffff_fef2u32 as i32 as i64 };
-    (adjust + 300) as u64
-}
-
-fn build_agent(cfg: &Config) -> ureq::Agent {
-    ureq::AgentBuilder::new()
-        .user_agent(USER_AGENT)
-        .timeout_connect(Duration::from_secs(cfg.connect_timeout_s.max(1)))
-        // Restarts the wait after every read: a silent connection is dropped
-        // after this many seconds.
-        .timeout_read(Duration::from_secs(cfg.idle_timeout_s.max(1)))
-        .redirects(10)
-        .build()
-}
-
-struct Probe {
-    total: u64,
-    resumable: bool,
-}
-
-fn probe(agent: &ureq::Agent, url: &str) -> Result<Probe, Abort> {
-    let resp = agent
-        .get(url)
-        .set("Range", "bytes=0-")
-        .set("Accept-Encoding", "identity")
-        .set("Accept", ACCEPT)
-        .call()
-        .map_err(|e| match e {
-            ureq::Error::Status(429, _) => {
-                Abort::Busy("The server is busy (HTTP 429, too many connections)".to_string())
-            }
-            ureq::Error::Status(code, _) => {
-                Abort::Failed(format!("The server answered HTTP {}", code))
-            }
-            other => Abort::Failed(format!("Cannot connect to the server: {}", other)),
-        })?;
-
-    let status = resp.status();
-    let resumable = status == 206;
-    let mut total = 0u64;
-    if resumable {
-        if let Some(cr) = resp.header("content-range") {
-            if let Some((_, rest)) = cr.split_once('/') {
-                total = rest.trim().parse::<u64>().unwrap_or(0);
-            }
-        }
+/// Finds work for a connection: a part nobody fills, or else the second half
+/// of the largest missing stretch.
+fn claim(shared: &Shared, conn: usize) -> Option<usize> {
+    let mut segs = shared.run.segments.lock().unwrap();
+    if let Some(i) = segs.iter().position(|s| s.owner.is_none() && s.remaining() > 0) {
+        segs[i].owner = Some(conn);
+        return Some(i);
     }
-    if total == 0 {
-        if let Some(len) = resp.header("content-length") {
-            total = len.trim().parse::<u64>().unwrap_or(0);
-        }
+    if !shared.splittable {
+        return None;
     }
-    Ok(Probe { total, resumable })
+    let i = (0..segs.len()).max_by_key(|&i| segs[i].remaining())?;
+    let new = split(&mut segs[i])?;
+    segs.push(Segment { owner: Some(conn), ..new });
+    Some(segs.len() - 1)
 }
 
-fn run(item: &Arc<Item>, cfg: &Config, limiter: &Arc<SpeedLimiter>) -> Result<(), Abort> {
-    let _ = std::fs::create_dir_all(&item.folder);
-    // A private copy: when a host refuses connections the engine files the
-    // number it tolerated (FUN_00503180, 0x503180) and saves the settings.
-    let mut cfg = cfg.clone();
-    let agent = Arc::new(build_agent(&cfg));
+pub fn split(seg: &mut Segment) -> Option<Segment> {
+    let gap = seg.remaining();
+    if gap < MIN_SPLIT {
+        return None;
+    }
+    // The last half goes to the new connection (end - gap / 2).
+    let middle = seg.end - gap / 2;
+    let new = Segment { start: middle, end: seg.end, ..Default::default() };
+    seg.end = middle - 1;
+    Some(new)
+}
 
-    let mut wanted = cfg.connections_for(&item.url) as usize;
-    let mut busy_waits = 0u32;
-    let mut total;
-    let mut resumable;
+type Body = Box<dyn Read + Send + Sync>;
 
-    // A server that answers 429 asks for fewer connections: the transfer is
-    // restarted with half as many, keeping every byte already received.
+fn connection(shared: &Shared, conn: usize, mut opened: Option<(usize, Body)>) {
+    let run = shared.run;
     loop {
-        let mut meta: Option<PartMeta> = std::fs::read_to_string(item.meta_path())
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok());
-        if let Some(m) = &meta {
-            if !item.data_path().exists() || m.url != item.url {
-                meta = None;
-            }
-        }
-
-        match &meta {
-            Some(m) => {
-                total = m.total;
-                resumable = m.resumable;
-            }
-            None => {
-                match probe(&agent, &item.url) {
-                    Ok(p) => {
-                        total = p.total;
-                        resumable = p.resumable;
-                    }
-                    Err(Abort::Busy(msg)) => {
-                        item.shared.cancel.store(false, Ordering::SeqCst);
-                        if wanted > 1 {
-                            wanted = (wanted / 2).max(1);
-                            std::thread::sleep(Duration::from_millis(600));
-                            continue;
-                        }
-                        if busy_waits < 3 {
-                            busy_waits += 1;
-                            let wait = 2u64 << busy_waits;
-                            std::thread::sleep(Duration::from_secs(wait.min(30)));
-                            continue;
-                        }
-                        return Err(Abort::Failed(msg));
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
-        }
-        item.shared.total.store(total, Ordering::Relaxed);
-        item.shared.resumable.store(resumable, Ordering::Relaxed);
-        if total == 0 {
-            return Err(Abort::Failed(
-                "The server did not report the file size".to_string(),
-            ));
-        }
-        // The host refused connections, so the number that finally worked is
-        // the one to remember for it (FUN_00503180, 0x503180).
-        if wanted < cfg.connections_for(&item.url) as usize {
-            cfg.record_server_cap(&item.url, wanted as u32);
-            cfg.save();
-        }
-
-        let segments: Vec<Segment> = match meta {
-            Some(m) => m.segments,
-            None => {
-                let conns = if resumable && total >= MIN_SPLIT {
-                    wanted as u32
-                } else {
-                    1
-                };
-                split(total, conns)
-            }
+        let (index, mut body) = match opened.take() {
+            Some((i, b)) => (i, Some(b)),
+            None => match claim(shared, conn) {
+                Some(i) => (i, None),
+                None => return,
+            },
         };
-        let connection_count = segments.len().max(1) as u32;
-
-        *item.shared.segments.lock().unwrap() = segments.clone();
-        if !item.data_path().exists() {
-            let f = std::fs::File::create(item.data_path())
-                .map_err(|e| Abort::Failed(format!("Cannot create the part file: {}", e)))?;
-            f.set_len(total)
-                .map_err(|e| Abort::Failed(format!("Cannot size the part file: {}", e)))?;
-        }
-        let done_before: u64 = segments.iter().map(|s| s.done).sum();
-        item.shared.done.store(done_before, Ordering::Relaxed);
-        write_meta(item, total, resumable, connection_count, &segments);
-
-        if item.shared.cancel.load(Ordering::SeqCst) {
-            return Err(Abort::Stopped);
-        }
-
-        item.set_status(Status::Downloading);
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .open(item.data_path())
-            .map_err(|e| Abort::Failed(format!("Cannot open the part file: {}", e)))?;
-
-        match transfer(item, &agent, limiter, &cfg, &file, segments, total, resumable) {
-            Ok(()) => {
-                if wanted < cfg.connections_for(&item.url) as usize {
-                    cfg.record_server_cap(&item.url, wanted as u32);
-                    cfg.save();
-                }
-                break;
+        let mut tries = 0;
+        loop {
+            let before = run.segments.lock().unwrap()[index].done;
+            let result = match body.take() {
+                Some(b) => receive(shared, conn, index, b),
+                None => reopen(shared, conn, index).and_then(|b| match b {
+                    Some(b) => receive(shared, conn, index, b),
+                    None => Ok(()),
+                }),
+            };
+            if run.stopped() || shared.fatal.lock().unwrap().is_some() {
+                return;
             }
-            Err(Abort::Busy(msg)) => {
-                // The server asked for fewer connections: keep every byte
-                // already received, reset the stop flag the failure set and
-                // try again with half as many connections.
-                item.shared.cancel.store(false, Ordering::SeqCst);
-                if wanted > 1 {
-                    wanted = (wanted / 2).max(1);
-                    std::thread::sleep(Duration::from_millis(600));
-                    continue;
-                }
-                // A single connection is still refused: wait it out a few
-                // times before calling the download failed.
-                if busy_waits < 3 {
-                    busy_waits += 1;
-                    let wait = 2u64 << busy_waits;
-                    std::thread::sleep(Duration::from_secs(wait.min(30)));
-                    continue;
-                }
-                return Err(Abort::Failed(msg));
+            let Err(r) = result else { break };
+            *shared.last_error.lock().unwrap() = r.text;
+            if run.segments.lock().unwrap()[index].done > before {
+                tries = 0;
             }
-            Err(e) => return Err(e),
+            tries += 1;
+            // A server that turns this connection away while others work gets
+            // left alone; its part waits for one of them.
+            let turned_away = r.status != 0 && run.alive.load(SeqCst) > 1;
+            if turned_away || tries > shared.job.net.retries {
+                run.segments.lock().unwrap()[index].owner = None;
+                return;
+            }
+            run.info(conn, "Connecting...");
+            if !run.sleep(Duration::from_secs(1)) {
+                return;
+            }
         }
     }
-
-    // Done: drop the part markers and keep the real file.
-    let final_path = item.final_path();
-    if final_path.exists() {
-        let _ = std::fs::remove_file(&final_path);
-    }
-    std::fs::rename(item.data_path(), &final_path)
-        .map_err(|e| Abort::Failed(format!("Cannot keep the finished file: {}", e)))?;
-    let _ = std::fs::remove_file(item.meta_path());
-    item.shared.done.store(total, Ordering::Relaxed);
-    Ok(())
 }
 
-/// Runs every byte range once, with `segments.len()` connections.
-#[allow(clippy::too_many_arguments)]
-fn transfer(
-    item: &Arc<Item>,
-    agent: &Arc<ureq::Agent>,
-    limiter: &Arc<SpeedLimiter>,
-    cfg: &Config,
-    file: &std::fs::File,
-    segments: Vec<Segment>,
-    total: u64,
-    resumable: bool,
-) -> Result<(), Abort> {
-    let connection_count = segments.len().max(1) as u32;
-    let file = Arc::new(file.try_clone().map_err(|e| {
-        Abort::Failed(format!("Cannot open the part file: {}", e))
-    })?);
-    let segments_shared = Arc::new(Mutex::new(segments));
-
-    // Keeps the part file description current while data flows.
-    let watcher_stop = Arc::new(AtomicU64::new(0));
-    {
-        let item = item.clone();
-        let segs = segments_shared.clone();
-        let flag = watcher_stop.clone();
-        std::thread::spawn(move || loop {
-            std::thread::sleep(Duration::from_millis(900));
-            if flag.load(Ordering::Relaxed) != 0 {
-                break;
-            }
-            let snapshot = segs.lock().unwrap().clone();
-            write_meta(&item, total, resumable, connection_count, &snapshot);
+/// Asks for the rest of a part. `None` when there is nothing left of it.
+fn reopen(shared: &Shared, conn: usize, index: usize) -> Result<Option<Body>, Refused> {
+    let seg = shared.run.segments.lock().unwrap()[index];
+    if seg.remaining() == 0 {
+        return Ok(None);
+    }
+    if !shared.splittable {
+        // No ranges here: the only way on is from the beginning.
+        shared.run.segments.lock().unwrap()[index].done = 0;
+    }
+    shared.run.info(conn, "Send GET...");
+    let range = shared.splittable.then_some((seg.pos(), seg.end));
+    let o = request(shared.agent, shared.job, range)?;
+    let total = shared.run.total();
+    if shared.splittable && (!o.partial || o.total != total || o.etag != shared.run.remote.lock().unwrap().0) {
+        return Err(Refused {
+            text: "The server sent a different file than before".into(),
+            status: 1,
         });
     }
-
-    let mut handles = Vec::new();
-    for worker in 0..connection_count as usize {
-        let item = item.clone();
-        let agent = agent.clone();
-        let limiter = limiter.clone();
-        let file = file.clone();
-        let segs = segments_shared.clone();
-        let cfg = cfg.clone();
-        handles.push(std::thread::spawn(move || {
-            item.shared.connections.fetch_add(1, Ordering::Relaxed);
-            let result = worker_loop(&item, &agent, &limiter, &file, &segs, &cfg, worker);
-            item.shared.connections.fetch_sub(1, Ordering::Relaxed);
-            result
-        }));
-    }
-
-    let mut failure: Option<Abort> = None;
-    for h in handles {
-        match h.join() {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                item.shared.cancel.store(true, Ordering::SeqCst);
-                if failure.is_none() {
-                    failure = Some(e);
-                }
-            }
-            Err(_) => {
-                if failure.is_none() {
-                    failure = Some(Abort::Failed("A connection stopped unexpectedly".into()));
-                }
-            }
-        }
-    }
-    watcher_stop.store(1, Ordering::Relaxed);
-
-    let snapshot = segments_shared.lock().unwrap().clone();
-    *item.shared.segments.lock().unwrap() = snapshot.clone();
-    write_meta(item, total, resumable, connection_count, &snapshot);
-
-    if let Some(e) = failure {
-        return Err(e);
-    }
-    if item.shared.cancel.load(Ordering::SeqCst) {
-        return Err(Abort::Stopped);
-    }
-    if snapshot.iter().any(|s| s.remaining() > 0) {
-        return Err(Abort::Stopped);
-    }
-    Ok(())
+    Ok(Some(o.reader))
 }
 
-fn split(total: u64, connections: u32) -> Vec<Segment> {
-    let n = connections.clamp(1, 32) as u64;
-    if total == 0 {
-        return vec![Segment {
-            start: 0,
-            end: 0,
-            done: 0,
-        }];
-    }
-    let mut out = Vec::new();
-    let mut start = 0u64;
-    for i in 0..n {
-        let remaining = total - start;
-        let parts_left = n - i;
-        if remaining == 0 {
-            break;
-        }
-        let size = remaining / parts_left;
-        let end = if i + 1 == n { total - 1 } else { start + size - 1 };
-        out.push(Segment {
-            start,
-            end,
-            done: 0,
-        });
-        start = end + 1;
-    }
-    out
-}
-
-fn write_meta(item: &Item, total: u64, resumable: bool, connections: u32, segments: &[Segment]) {
-    let meta = PartMeta {
-        url: item.url.clone(),
-        total,
-        resumable,
-        connections,
-        segments: segments.to_vec(),
-    };
-    if let Ok(text) = serde_json::to_string(&meta) {
-        let tmp = item.folder.join(format!("{}.idmpart.json.tmp", item.file_name));
-        if std::fs::write(&tmp, text).is_ok() {
-            let _ = std::fs::rename(tmp, item.meta_path());
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn worker_loop(
-    item: &Arc<Item>,
-    agent: &ureq::Agent,
-    limiter: &Arc<SpeedLimiter>,
-    file: &std::fs::File,
-    segs: &Arc<Mutex<Vec<Segment>>>,
-    cfg: &Config,
-    worker: usize,
-) -> Result<(), Abort> {
-    let count = segs.lock().unwrap().len().max(1);
-    let mut idx = worker;
-    while idx < count {
-        if item.shared.cancel.load(Ordering::SeqCst) {
-            return Err(Abort::Stopped);
-        }
-        let (start, end, done) = {
-            let s = segs.lock().unwrap();
-            let seg = s[idx];
-            (seg.start, seg.end, seg.done)
-        };
-        if done < end.saturating_sub(start) + 1 {
-            let mut attempt = 0u32;
-            loop {
-                if item.shared.cancel.load(Ordering::SeqCst) {
-                    return Err(Abort::Stopped);
-                }
-                match fetch_range(item, agent, limiter, file, segs, idx, start, end) {
-                    Ok(()) => break,
-                    Err(Abort::Stopped) => return Err(Abort::Stopped),
-                    Err(Abort::Busy(msg)) => return Err(Abort::Busy(msg)),
-                    Err(Abort::Failed(msg)) => {
-                        attempt += 1;
-                        if attempt > cfg.max_retries {
-                            return Err(Abort::Failed(msg));
-                        }
-                        // The original numbers its restarts: "Connection
-                        // restarted because of timeout (1)" .. "(3)"
-                        // (state machine at 0x595410, three variants).
-                        eprintln!(
-                            "Connection restarted because of timeout ({})",
-                            attempt
-                        );
-                        // The wait between restarts is our own choice; the
-                        // original's back-off length was not recovered.
-                        let wait = (1u64 << attempt.min(5)).min(30);
-                        std::thread::sleep(Duration::from_secs(wait));
-                    }
-                }
-            }
-        }
-        idx += count;
-    }
-    Ok(())
-}
-
-fn fetch_range(
-    item: &Arc<Item>,
-    agent: &ureq::Agent,
-    limiter: &Arc<SpeedLimiter>,
-    file: &std::fs::File,
-    segs: &Arc<Mutex<Vec<Segment>>>,
-    idx: usize,
-    start: u64,
-    end: u64,
-) -> Result<(), Abort> {
-    let mut offset = start + segs.lock().unwrap()[idx].done;
-    if offset > end {
-        return Ok(());
-    }
-    // `Range: bytes=%I64d-%I64d`
-    let range = format!("bytes={}-{}", offset, end);
-    let resp = agent
-        .get(&item.url)
-        .set("Range", &range)
-        .set("Accept-Encoding", "identity")
-        .set("Accept", ACCEPT)
-        .call()
-        .map_err(|e| match e {
-            ureq::Error::Status(429, _) => Abort::Busy(
-                "The server is busy (HTTP 429, too many connections)".to_string(),
-            ),
-            ureq::Error::Status(503, _) => {
-                Abort::Failed("The server is not available (HTTP 503)".to_string())
-            }
-            other => Abort::Failed(format!("Connection restarted because of timeout: {}", other)),
-        })?;
-
-    if resp.status() == 200 && offset > 0 {
-        return Err(Abort::Failed(
-            "The server does not support resume".to_string(),
-        ));
-    }
-    let mut reader = resp.into_reader();
+fn receive(shared: &Shared, conn: usize, index: usize, mut body: Body) -> Result<(), Refused> {
+    let run = shared.run;
+    let broken = |text: String| Refused { text, status: 0 };
+    run.info(conn, "Receiving data...");
     let mut buf = vec![0u8; CHUNK];
-    // A block counts only once it is on disk in full: the original keeps the
-    // same boundary and, when a connection dies, logs
-    // "Truncate file, delete %ld bytes" for the part it had not committed
-    // (0x5ad2e0, state 6, committed position in +0xc89). Bytes that arrived
-    // and were written whole are kept, so a timeout resumes where it stopped.
-    let mut committed = start + segs.lock().unwrap()[idx].done;
     loop {
-        if item.shared.cancel.load(Ordering::SeqCst) {
-            return Err(Abort::Stopped);
+        // The end may have moved closer: another connection took the rest.
+        let seg = run.segments.lock().unwrap()[index];
+        if seg.remaining() == 0 {
+            return Ok(());
         }
-        let want = (end - offset + 1).min(CHUNK as u64) as usize;
-        let n = match reader.read(&mut buf[..want]) {
-            Ok(n) => n,
-            Err(e) => {
-                return Err(Abort::Failed(format!(
-                    "The data transfer was interrupted: {}",
-                    e
-                )));
-            }
-        };
+        let mut want = seg.remaining().min(CHUNK as u64) as usize;
+        let limit = run.limit.load(SeqCst);
+        if limit > 0 {
+            want = want.min((limit / 16).clamp(512, CHUNK as u64) as usize);
+        }
+        let n = body.read(&mut buf[..want]).map_err(|e| broken(format!("The connection was lost: {e}")))?;
+        if run.stopped() {
+            return Ok(());
+        }
         if n == 0 {
-            break;
+            if seg.end == OPEN_END {
+                // Unknown size: the end of the answer is the end of the file.
+                let mut segs = run.segments.lock().unwrap();
+                if segs[index].done == 0 {
+                    segs.clear();
+                } else {
+                    segs[index].end = seg.pos() - 1;
+                }
+                return Ok(());
+            }
+            return Err(broken("The server closed the connection too early".into()));
         }
-        match write_at(file, &buf[..n], offset) {
-            Ok(written) if written == n => {
-                offset += n as u64;
-                committed = offset;
-                segs.lock().unwrap()[idx].done = committed - start;
-                item.shared.done.fetch_add(n as u64, Ordering::Relaxed);
-                limiter.throttle(n);
-            }
-            Ok(written) => {
-                // A short write: drop the tail so the retry rewrites it.
-                rollback(segs, idx, start, committed, (n - written) as u64);
-                return Err(Abort::Failed(
-                    "Cannot write the file: the disk accepted only part of the block".to_string(),
-                ));
-            }
-            Err(e) => {
-                // The block may have landed half-way before the disk failed.
-                let landed = parse_landed(&e);
-                rollback(segs, idx, start, committed, landed);
-                return Err(Abort::Failed(format!("Cannot write the file: {}", e)));
-            }
+        let Some(pass) = run.pass() else { return Ok(()) };
+        if let Err(e) = write_at(shared.file, &buf[..n], seg.pos()) {
+            *shared.fatal.lock().unwrap() = Some(format!("Cannot write the file: {e}"));
+            return Ok(());
         }
-        if offset > end {
-            break;
+        {
+            // Bytes count only once they are on disk.
+            let mut segs = run.segments.lock().unwrap();
+            let s = &mut segs[index];
+            s.done += (n as u64).min(s.remaining());
+        }
+        drop(pass);
+        if let Some(c) = run.conns.lock().unwrap().get_mut(conn) {
+            c.downloaded += n as u64;
+        }
+        run.throttle(n);
+    }
+}
+
+fn finish(job: &Job, run: &Run, part: &std::path::Path) -> Result<Outcome, String> {
+    let mut name = job.file_name.clone();
+    if !job.overwrite && !job.only_if_changed {
+        name = numbered_name(&name, |n| job.folder.join(n).exists());
+    }
+    let target = job.folder.join(&name);
+    // A virus scanner may hold the file for a moment.
+    let mut last = String::new();
+    for _ in 0..10 {
+        let Some(_pass) = run.pass() else { return Err("Stopped".into()) };
+        match std::fs::rename(part, &target) {
+            Ok(()) => {
+                if job.server_date {
+                    let when = run.remote.lock().unwrap().1.clone();
+                    if let (Ok(t), Ok(f)) = (
+                        chrono::DateTime::parse_from_rfc2822(&when),
+                        std::fs::OpenOptions::new().write(true).open(&target),
+                    ) {
+                        let _ = f.set_modified(t.into());
+                    }
+                }
+                let done = Outcome::Complete { file_name: name };
+                // Said before a stop can come in between.
+                *run.outcome.lock().unwrap() = Some(done.clone());
+                return Ok(done);
+            }
+            Err(e) => last = e.to_string(),
+        }
+        drop(_pass);
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    Err(format!("The file is complete but can't be renamed: {last}"))
+}
+
+// ---------------------------------------------------------------------------
+// Disk
+// ---------------------------------------------------------------------------
+
+#[cfg(windows)]
+fn write_at(file: &File, mut buf: &[u8], mut at: u64) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        match file.seek_write(buf, at)? {
+            0 => return Err(std::io::ErrorKind::WriteZero.into()),
+            n => {
+                buf = &buf[n..];
+                at += n as u64;
+            }
         }
     }
     Ok(())
 }
 
-/// Rewinds the part to `committed` and says so, the way the original logs
-/// `Truncate file, delete %ld bytes`. The bytes stay in the shared file until
-/// the retry overwrites them — truncating a file that other connections are
-/// still writing into would throw their data away too.
-fn rollback(
-    segs: &Arc<Mutex<Vec<Segment>>>,
-    idx: usize,
-    start: u64,
-    committed: u64,
-    tail: u64,
-) {
-    if tail > 0 {
-        eprintln!("Truncate file, delete {} bytes", tail);
-    }
-    segs.lock().unwrap()[idx].done = committed - start;
+#[cfg(unix)]
+fn write_at(file: &File, buf: &[u8], at: u64) -> std::io::Result<()> {
+    std::os::unix::fs::FileExt::write_all_at(file, buf, at)
 }
 
-/// Bytes the failed write had already put on disk, when the message says so.
-fn parse_landed(e: &std::io::Error) -> u64 {
-    let text = e.to_string();
-    text.split("after ")
-        .nth(1)
-        .and_then(|rest| rest.split(" of ").next())
-        .and_then(|n| n.parse::<u64>().ok())
-        .unwrap_or(0)
+/// Without this, Windows fills the file with zeros up to the first far write,
+/// which stalls big downloads at the start. macOS and Linux don't need it.
+#[cfg(windows)]
+fn make_sparse(file: &File) {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::{Ioctl::FSCTL_SET_SPARSE, IO::DeviceIoControl};
+    let mut out = 0u32;
+    // SAFETY: the handle is open for the whole call and no buffers are passed.
+    unsafe {
+        DeviceIoControl(
+            file.as_raw_handle() as _,
+            FSCTL_SET_SPARSE,
+            std::ptr::null(),
+            0,
+            std::ptr::null_mut(),
+            0,
+            &mut out,
+            std::ptr::null_mut(),
+        );
+    }
 }
+
+#[cfg(not(windows))]
+fn make_sparse(_: &File) {}
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
 
     #[test]
-    fn a_connection_waits_30_or_300_seconds() {
-        // FUN_00595410 (0x595410) and FUN_005ad2e0 (0x5ad2e0): 300 s while the
-        // connection waits for the server, 30 s in every other state.
-        assert_eq!(wait_seconds(true), 300);
-        assert_eq!(wait_seconds(false), 30);
+    fn connection_count_follows_the_missing_bytes() {
+        assert_eq!(connections_for_size(0x2800, 8), 1);
+        assert_eq!(connections_for_size(0x2800 * 3, 8), 3);
+        assert_eq!(connections_for_size(1 << 30, 8), 8);
+        assert_eq!(connections_for_size(1 << 30, 99), 32);
+    }
 
-        let cfg = crate::model::Config::default();
-        assert_eq!(cfg.connect_timeout_s, 300);
-        assert_eq!(cfg.idle_timeout_s, 30);
+    #[test]
+    fn a_part_is_halved_only_when_it_is_big_enough() {
+        let mut s = Segment { start: 0, end: 99_999, done: 20_000, owner: None };
+        let new = split(&mut s).unwrap();
+        assert_eq!((s.end, new.start, new.end), (59_998, 59_999, 99_999));
+        assert_eq!(s.remaining() + new.remaining(), 80_000);
+        let mut small = Segment { start: 0, end: MIN_SPLIT - 2, ..Default::default() };
+        assert!(split(&mut small).is_none());
+    }
+
+    #[test]
+    fn names_from_the_server() {
+        let n = |v: &str| disposition_name(v);
+        assert_eq!(n("attachment; filename=\"a b.zip\"").unwrap(), "a b.zip");
+        assert_eq!(n("attachment; filename=x.zip; filename*=UTF-8''%E1%BA%A3nh.zip").unwrap(), "ảnh.zip");
+        assert_eq!(n("attachment; filename=\"../../x.exe\"").unwrap(), "x.exe");
+        assert!(n("inline").is_none());
+    }
+
+    #[derive(Clone, Copy, Default)]
+    pub struct Server {
+        pub no_ranges: bool,
+        pub no_length: bool,
+        /// Close the connection after this many bytes.
+        pub cut: usize,
+        /// Turn away requests beyond this many at once.
+        pub max: usize,
+        /// Milliseconds between 16 KB blocks.
+        pub slow: u64,
+        pub etag: u32,
+    }
+
+    /// A small web server on this computer for the tests below.
+    pub fn serve(data: Arc<Vec<u8>>, o: Server) -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/file.bin", listener.local_addr().unwrap());
+        let peak = Arc::new(AtomicUsize::new(0));
+        let open = Arc::new(AtomicUsize::new(0));
+        let seen = peak.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let (Ok(mut stream), data) = (stream, data.clone()) else { continue };
+                let (open, peak) = (open.clone(), peak.clone());
+                std::thread::spawn(move || {
+                    let mut range = None;
+                    for line in BufReader::new(stream.try_clone().unwrap()).lines() {
+                        let line = line.unwrap_or_default().to_ascii_lowercase();
+                        if let Some(r) = line.strip_prefix("range: bytes=") {
+                            let (a, b) = r.split_once('-').unwrap();
+                            let b = b.parse().unwrap_or(data.len() - 1);
+                            range = Some((a.parse::<usize>().unwrap(), b));
+                        }
+                        if line.is_empty() {
+                            break;
+                        }
+                    }
+                    let now = open.fetch_add(1, SeqCst) + 1;
+                    peak.fetch_max(now, SeqCst);
+                    if o.max > 0 && now > o.max {
+                        let _ = stream.write_all(b"HTTP/1.1 503 Busy\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    } else {
+                        let (body, head) = match range.filter(|_| !o.no_ranges) {
+                            Some((a, b)) => (
+                                &data[a..=b],
+                                format!("206 Partial\r\nContent-Range: bytes {a}-{b}/{}", data.len()),
+                            ),
+                            None => (&data[..], "200 OK".to_string()),
+                        };
+                        let length = if o.no_length { String::new() } else { format!("Content-Length: {}\r\n", body.len()) };
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 {head}\r\n{length}ETag: \"{}\"\r\nConnection: close\r\n\r\n",
+                            o.etag
+                        );
+                        let body = if o.cut > 0 { &body[..body.len().min(o.cut)] } else { body };
+                        for block in body.chunks(16 * 1024) {
+                            if stream.write_all(block).is_err() {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(o.slow));
+                        }
+                    }
+                    open.fetch_sub(1, SeqCst);
+                });
+            }
+        });
+        (url, seen)
+    }
+
+    pub fn data(len: usize) -> Arc<Vec<u8>> {
+        let mut x = 0x1234_5678u32;
+        Arc::new(
+            (0..len)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 17;
+                    x ^= x << 5;
+                    x as u8
+                })
+                .collect(),
+        )
+    }
+
+    fn job(url: &str, test: &str) -> Job {
+        let folder = std::env::temp_dir().join(format!("ig-test-{}-{test}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        Job {
+            url: url.into(),
+            folder,
+            file_name: "file.bin".into(),
+            login: String::new(),
+            password: String::new(),
+            referer: String::new(),
+            cookie: String::new(),
+            net: Net { user_agent: "test".into(), proxy: None, connect_timeout: 5, idle_timeout: 5, retries: 3 },
+            connections: 8,
+            segments: Vec::new(),
+            total: 0,
+            etag: String::new(),
+            last_modified: String::new(),
+            overwrite: false,
+            server_date: false,
+            only_if_changed: false,
+        }
+    }
+
+    fn wait(run: &Run) -> Outcome {
+        for _ in 0..3000 {
+            if let Some(o) = run.outcome() {
+                return o;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the transfer never ended");
+    }
+
+    fn check(job: &Job, run: &Run, data: &[u8]) {
+        let done = wait(run);
+        assert_eq!(done, Outcome::Complete { file_name: "file.bin".into() });
+        assert!(std::fs::read(job.folder.join("file.bin")).unwrap() == data, "the bytes differ");
+        assert!(!part_path(&job.folder, "file.bin").exists());
+        let _ = std::fs::remove_dir_all(&job.folder);
+    }
+
+    /// Carries what a stopped transfer had into the next one, as the window does.
+    fn carry(job: &mut Job, run: &Run) {
+        let mut item = Item::default();
+        run.copy_into(&mut item);
+        job.segments = item.segments;
+        job.total = item.total;
+        job.etag = item.etag;
+        job.last_modified = item.last_modified;
+    }
+
+    #[test]
+    fn eight_connections_build_the_same_file() {
+        let d = data(3_000_000);
+        let (url, peak) = serve(d.clone(), Server { slow: 5, ..Default::default() });
+        let j = job(&url, "eight");
+        let run = start(j.clone(), 0, || {});
+        check(&j, &run, &d);
+        assert_eq!(run.conns.lock().unwrap().len(), 8);
+        // The server still counts a connection for a moment after it was
+        // closed here, so it may see a few more than eight.
+        assert!(peak.load(SeqCst) >= 8);
+        assert!(run.segments.lock().unwrap().len() >= 8);
+    }
+
+    #[test]
+    fn stop_and_resume_keeps_what_was_downloaded() {
+        let d = data(2_000_000);
+        let (url, _) = serve(d.clone(), Server { slow: 20, ..Default::default() });
+        let mut j = job(&url, "resume");
+        let run = start(j.clone(), 0, || {});
+        std::thread::sleep(Duration::from_millis(300));
+        run.stop();
+        carry(&mut j, &run);
+        let kept: u64 = j.segments.iter().map(|s| s.done).sum();
+        assert!(kept > 0 && kept < d.len() as u64, "kept {kept}");
+        let again = start(j.clone(), 0, || {});
+        check(&j, &again, &d);
+        let new: u64 = again.conns.lock().unwrap().iter().map(|c| c.downloaded).sum();
+        assert!(new <= d.len() as u64 - kept + 8 * CHUNK as u64, "downloaded {new} again after {kept}");
+    }
+
+    #[test]
+    fn a_changed_file_starts_over() {
+        let old = data(1_000_000);
+        let (url, _) = serve(old, Server { slow: 80, etag: 1, ..Default::default() });
+        let mut j = job(&url, "changed");
+        let run = start(j.clone(), 0, || {});
+        std::thread::sleep(Duration::from_millis(200));
+        run.stop();
+        assert!(run.done() > 0 && run.outcome() != Some(Outcome::Complete { file_name: "file.bin".into() }));
+        carry(&mut j, &run);
+        let new = Arc::new(vec![7u8; 1_000_000]);
+        let (url, _) = serve(new.clone(), Server { etag: 2, ..Default::default() });
+        j.url = url;
+        let again = start(j.clone(), 0, || {});
+        check(&j, &again, &new);
+    }
+
+    #[test]
+    fn nothing_is_written_after_a_stop() {
+        let d = data(2_000_000);
+        let (url, _) = serve(d.clone(), Server { slow: 1, ..Default::default() });
+        for round in 0..10 {
+            let j = job(&url, &format!("after{round}"));
+            let run = start(j.clone(), 0, || {});
+            std::thread::sleep(Duration::from_millis(10 + round * 6));
+            run.stop();
+            // Another transfer may own the file from here on.
+            std::fs::create_dir_all(&j.folder).unwrap();
+            let part = part_path(&j.folder, "file.bin");
+            std::fs::write(&part, vec![0u8; d.len()]).unwrap();
+            std::thread::sleep(Duration::from_millis(120));
+            assert!(std::fs::read(&part).unwrap().iter().all(|b| *b == 0), "round {round}");
+            let _ = std::fs::remove_dir_all(&j.folder);
+        }
+    }
+
+    #[test]
+    fn lost_connections_pick_up_where_they_were() {
+        let d = data(1_500_000);
+        let (url, _) = serve(d.clone(), Server { cut: 120_000, ..Default::default() });
+        let mut j = job(&url, "cut");
+        j.connections = 4;
+        let run = start(j.clone(), 0, || {});
+        check(&j, &run, &d);
+    }
+
+    #[test]
+    fn a_busy_server_is_served_with_fewer_connections() {
+        let d = data(1_000_000);
+        let (url, _) = serve(d.clone(), Server { max: 2, slow: 5, ..Default::default() });
+        let j = job(&url, "busy");
+        let run = start(j.clone(), 0, || {});
+        check(&j, &run, &d);
+    }
+
+    #[test]
+    fn servers_without_ranges_or_sizes_work() {
+        let d = data(400_000);
+        for (name, o) in [
+            ("noranges", Server { no_ranges: true, ..Default::default() }),
+            ("nolength", Server { no_ranges: true, no_length: true, ..Default::default() }),
+        ] {
+            let (url, _) = serve(d.clone(), o);
+            let j = job(&url, name);
+            let run = start(j.clone(), 0, || {});
+            check(&j, &run, &d);
+            assert_eq!(run.total(), d.len() as u64);
+            assert_eq!(run.resumable(), Some(false));
+        }
+    }
+
+    #[test]
+    fn the_speed_limit_holds() {
+        let d = data(300_000);
+        let (url, _) = serve(d.clone(), Server::default());
+        let j = job(&url, "limit");
+        let begin = Instant::now();
+        let run = start(j.clone(), 150_000, || {});
+        check(&j, &run, &d);
+        let s = begin.elapsed().as_secs_f64();
+        assert!((1.6..3.5).contains(&s), "300 KB at 150 KB/s took {s:.2} s");
+    }
+
+    #[test]
+    fn an_existing_file_is_never_replaced_silently() {
+        let d = data(50_000);
+        let (url, _) = serve(d.clone(), Server::default());
+        let j = job(&url, "exists");
+        std::fs::create_dir_all(&j.folder).unwrap();
+        std::fs::write(j.folder.join("file.bin"), b"mine").unwrap();
+        let run = start(j.clone(), 0, || {});
+        assert_eq!(wait(&run), Outcome::Complete { file_name: "file_2.bin".into() });
+        assert_eq!(std::fs::read(j.folder.join("file.bin")).unwrap(), b"mine");
+        let _ = std::fs::remove_dir_all(&j.folder);
+    }
+
+    #[test]
+    fn synchronizing_skips_a_file_that_did_not_change() {
+        let d = data(60_000);
+        let (url, _) = serve(d.clone(), Server { etag: 5, ..Default::default() });
+        let mut j = job(&url, "sync");
+        let run = start(j.clone(), 0, || {});
+        wait(&run);
+        carry(&mut j, &run);
+        j.only_if_changed = true;
+        assert_eq!(wait(&start(j.clone(), 0, || {})), Outcome::Unchanged);
+        j.etag = "\"4\"".into();
+        check(&j, &start(j.clone(), 0, || {}), &d);
     }
 }

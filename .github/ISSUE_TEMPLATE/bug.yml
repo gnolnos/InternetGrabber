@@ -1,0 +1,28 @@
+name: Báo lỗi / Bug report
+description: Có gì đó không chạy đúng / Something doesn't work
+labels: [bug]
+body:
+  - type: dropdown
+    id: system
+    attributes:
+      label: Máy của bạn / Your system
+      options: [Windows, macOS (Apple), macOS (Intel), Linux]
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: Chuyện gì xảy ra? / What happened?
+      description: Bạn đã bấm gì, bạn mong đợi gì và bạn thấy gì. Đừng dán mật khẩu hay liên kết riêng tư.
+    validations:
+      required: true
+  - type: textarea
+    id: picture
+    attributes:
+      label: Ảnh chụp màn hình / Screenshot
+      description: Kéo thả ảnh vào đây nếu có.
+  - type: input
+    id: version
+    attributes:
+      label: Phiên bản / Version
+      description: Xem trong Trợ giúp > Giới thiệu.

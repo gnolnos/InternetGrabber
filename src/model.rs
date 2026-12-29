@@ -1,530 +1,544 @@
-// Data model: configuration, categories, queues and download entries.
+// Settings, categories, queues and download entries, and how they are saved.
 //
-// Defaults in this file come from app/MECHANICS.md, which records where each
-// number was read in the original program.
+// MECHANICS.md records where each default comes from.
 
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
-use std::sync::Mutex;
-
-#[allow(dead_code)]
-pub const CONFIG_VERSION: u32 = 1;
+use crate::engine::Run;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 // ---------------------------------------------------------------------------
-// Categories (default names and file-type masks read from the original)
+// Categories
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Category {
     pub name: String,
-    pub folder: String,
-    /// Space separated list of extensions; `r0*` style wildcards are allowed.
+    pub folder: PathBuf,
+    /// Extensions separated by spaces; `r0*` style wildcards are allowed.
     pub mask: String,
-    /// Category number the original stores under its own key (`ID`).
-    /// General 0, Programs 1, Music 2, Video 3, Documents 5, Compressed 7,
-    /// read from the constructor of CIDMFoldersTree (0x4cd490).
-    #[serde(default)]
-    pub id: u32,
+    /// Sites this category is limited to, when `sites_only` is on.
+    pub sites: String,
+    pub sites_only: bool,
+    pub remember_path: bool,
 }
 
-/// Default categories, in the order the original creates them: the five typed
-/// categories first (Compressed, Documents, Music, Programs, Video — the order
-/// of the calls in `CIDMFoldersTree` at 0x4cd490), then the General fallback.
-pub fn default_categories(download_dir: &str) -> Vec<Category> {
-    let base = download_dir.trim_end_matches(['/', '\\']).to_string();
-    let make = |id: u32, name: &str, mask: &str| Category {
-        name: name.to_string(),
-        folder: format!("{}/{}", base, name),
-        mask: mask.to_string(),
-        id,
+pub const GENERAL: &str = "General";
+
+/// File types per category.
+pub fn default_categories(base: &Path) -> Vec<Category> {
+    let make = |name: &str, mask: &str| Category {
+        name: name.into(),
+        folder: if name == GENERAL { base.into() } else { base.join(name) },
+        mask: mask.into(),
+        ..Default::default()
     };
     vec![
+        make("Compressed", "zip rar r0* r1* arj gz sit sitx sea ace bz2 7z"),
+        make("Documents", "doc pdf ppt pps docx pptx"),
+        make("Music", "mp3 wav wma mpa ram ra aac aif m4a tsa"),
+        make("Programs", "exe msi"),
         make(
-            7,
-            "Compressed",
-            "zip rar r0* r1* arj gz sit sitx sea ace bz2 7z",
-        ),
-        make(5, "Documents", "doc pdf ppt pps docx pptx"),
-        make(2, "Music", "mp3 wav wma mpa ram ra aac aif m4a tsa"),
-        make(1, "Programs", "exe msi"),
-        make(
-            3,
             "Video",
             "avi mpg mpe mpeg asf wmv mov qt rm mp4 flv m4v webm ogv ogg mkv ts tsv",
         ),
-        make(0, "General", ""),
+        make(GENERAL, ""),
     ]
 }
 
-/// Extension of a URL path, lower case, without the dot.
-pub fn url_extension(url: &str) -> Option<String> {
-    let no_query = url.split(['?', '#']).next().unwrap_or(url);
-    let last = no_query.rsplit('/').next().unwrap_or("");
-    let ext = last.rsplit_once('.')?.1;
-    if ext.is_empty() || ext.len() > 8 {
-        return None;
+pub fn extension(name: &str) -> String {
+    match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && ext.len() <= 8 => ext.to_ascii_lowercase(),
+        _ => String::new(),
     }
-    Some(ext.to_ascii_lowercase())
 }
 
-fn mask_matches(mask: &str, ext: &str) -> bool {
-    mask.split_whitespace().any(|m| {
-        let m = m.to_ascii_lowercase();
-        if let Some(prefix) = m.strip_suffix('*') {
-            ext.starts_with(prefix)
+/// `*` stands for any run of characters, the only wildcard the original names.
+pub fn wildcard(pattern: &str, text: &str) -> bool {
+    let (pattern, text) = (pattern.to_lowercase(), text.to_lowercase());
+    let parts: Vec<&str> = pattern.split('*').collect();
+    if parts.len() == 1 {
+        return pattern == text;
+    }
+    let mut rest = text.as_str();
+    for (i, part) in parts.iter().enumerate() {
+        if i == 0 {
+            match rest.strip_prefix(part) {
+                Some(r) => rest = r,
+                None => return false,
+            }
+        } else if i == parts.len() - 1 {
+            return rest.ends_with(part);
         } else {
-            m == ext
-        }
-    })
-}
-
-pub fn category_for(cats: &[Category], url: &str) -> String {
-    if let Some(ext) = url_extension(url) {
-        for c in cats {
-            if c.name.eq_ignore_ascii_case("General") {
-                continue;
-            }
-            if mask_matches(&c.mask, &ext) {
-                return c.name.clone();
+            match rest.find(part) {
+                Some(at) => rest = &rest[at + part.len()..],
+                None => return false,
             }
         }
     }
-    "General".to_string()
+    true
 }
 
-pub fn folder_for(cats: &[Category], name: &str) -> PathBuf {
-    cats.iter()
-        .find(|c| c.name == name)
-        .map(|c| PathBuf::from(&c.folder))
-        .unwrap_or_else(|| PathBuf::from("."))
+pub fn host_of(url: &str) -> String {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
+    host.to_ascii_lowercase()
+}
+
+// ---------------------------------------------------------------------------
+// Queues and the scheduler
+// ---------------------------------------------------------------------------
+
+pub const MAIN_QUEUE: u32 = 1;
+pub const SYNC_QUEUE: u32 = 2;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Queue {
+    pub id: u32,
+    pub name: String,
+    /// "Download N files at the same time": 4 for the built-in queues.
+    pub files_at_once: u32,
+    pub periodic: bool,
+    pub start_on_launch: bool,
+    pub start_on: bool,
+    pub start: (u32, u32),
+    pub every_on: bool,
+    pub every: (u32, u32),
+    pub once: bool,
+    pub once_date: String,
+    /// Sunday first.
+    pub days: [bool; 7],
+    pub stop_on: bool,
+    pub stop: (u32, u32),
+    pub retries_on: bool,
+    pub retries: u32,
+    pub open_on: bool,
+    pub open_file: String,
+    pub exit_when_done: bool,
+    pub turn_off: bool,
+}
+
+impl Default for Queue {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            name: String::new(),
+            files_at_once: 4,
+            periodic: false,
+            start_on_launch: false,
+            start_on: false,
+            // 23:00 to 07:30, every day, both off.
+            start: (23, 0),
+            every_on: false,
+            every: (2, 0),
+            once: false,
+            once_date: String::new(),
+            days: [true; 7],
+            stop_on: false,
+            stop: (7, 30),
+            retries_on: true,
+            retries: 10,
+            open_on: false,
+            open_file: String::new(),
+            exit_when_done: false,
+            turn_off: false,
+        }
+    }
+}
+
+pub fn default_queues() -> Vec<Queue> {
+    vec![
+        Queue {
+            id: MAIN_QUEUE,
+            name: "Main download queue".into(),
+            ..Default::default()
+        },
+        Queue {
+            id: SYNC_QUEUE,
+            name: "Synchronization queue".into(),
+            periodic: true,
+            ..Default::default()
+        },
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// List columns, in their usual order
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum Col {
+    Name,
+    Added,
+    Queue,
+    Size,
+    Status,
+    TimeLeft,
+    Rate,
+    LastTry,
+    Description,
+    SaveTo,
+    Referer,
+}
+
+impl Col {
+    pub fn title(self) -> &'static str {
+        match self {
+            Col::Name => "File Name",
+            Col::Added => "Date Added",
+            Col::Queue => "Q",
+            Col::Size => "Size",
+            Col::Status => "Status",
+            Col::TimeLeft => "Time left",
+            Col::Rate => "Transfer rate",
+            Col::LastTry => "Last Try Date",
+            Col::Description => "Description",
+            Col::SaveTo => "Save To",
+            Col::Referer => "Referer",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Column {
+    pub col: Col,
+    pub width: f32,
+    pub visible: bool,
+}
+
+/// Order and visibility are the original's; widths are larger
+/// because this window is.
+pub fn default_columns() -> Vec<Column> {
+    let c = |col, width, visible| Column { col, width, visible };
+    vec![
+        c(Col::Name, 262.0, true),
+        c(Col::Added, 130.0, false),
+        c(Col::Queue, 24.0, true),
+        c(Col::Size, 82.0, true),
+        c(Col::Status, 96.0, true),
+        c(Col::TimeLeft, 114.0, true),
+        c(Col::Rate, 104.0, true),
+        c(Col::LastTry, 138.0, true),
+        c(Col::Description, 170.0, true),
+        c(Col::SaveTo, 220.0, false),
+        c(Col::Referer, 200.0, false),
+    ]
 }
 
 // ---------------------------------------------------------------------------
 // Settings
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum Duplicate {
+    Ask,
+    Number,
+    Overwrite,
+    Resume,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ServerLimit {
+    /// `host` or `scheme://host`; asterisks allowed.
+    pub server: String,
+    pub connections: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
-pub struct Scheduler {
-    pub enabled: bool,
-    pub hour: u32,
-    pub minute: u32,
-    /// Sunday .. Saturday
-    pub days: [bool; 7],
-    pub start_queue: bool,
-    pub exit_when_done: bool,
-    pub last_fired: String,
-}
-
-impl Default for Scheduler {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            hour: 1,
-            minute: 0,
-            // Monday .. Friday, like a working-week schedule
-            days: [false, true, true, true, true, true, false],
-            start_queue: true,
-            exit_when_done: false,
-            last_fired: String::new(),
-        }
-    }
-}
-
-impl Scheduler {
-    /// The day set as the numbers the queue file holds. This rebuild writes
-    /// 0 Sunday .. 6 Saturday in the order of `days`; which number the original
-    /// gave each day was not recovered, because FUN_004a2280 only ever reads the
-    /// file back as a set of longs.
-    pub fn day_numbers(&self) -> Vec<i64> {
-        self.days
-            .iter()
-            .enumerate()
-            .filter(|(_, on)| **on)
-            .map(|(i, _)| i as i64)
-            .collect()
-    }
-
-    pub fn set_day_numbers(&mut self, numbers: &[i64]) {
-        self.days = [false; 7];
-        for n in numbers {
-            if (0..7).contains(n) {
-                self.days[*n as usize] = true;
-            }
-        }
-    }
-}
-
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-#[serde(default)]
-pub struct Config {
-    pub download_dir: String,
-    /// "Default max. conn. number" in the original options dialog.
+pub struct Settings {
+    pub download_dir: PathBuf,
     pub max_connections: u32,
-    /// "Max. connections number for a server".
-    pub max_connections_per_server: u32,
-    /// Per-server caps, keyed `scheme://host` — the original keeps these under
-    /// `Software\DownloadManager\MCN\<scheme>://<host>`, value `number`
-    /// (DWORD), written by CMcn::Set (0x503180).
-    #[serde(default)]
-    pub server_connection_caps: std::collections::BTreeMap<String, u32>,
-    /// Long wait used while the server answers a connection.
+    pub server_limits: Vec<ServerLimit>,
     pub connect_timeout_s: u64,
-    /// Short wait for data once a connection is open.
     pub idle_timeout_s: u64,
-    /// "Connection restarted because of timeout (1/2/3)".
     pub max_retries: u32,
-    /// 0 means no limit ("bUseSpeedLimiter" off).
-    pub speed_limit_bps: u64,
-    /// The 4-byte switch `bUseSpeedLimiter` (`FUN_005c03c0`, 0x5c03c0). While
-    /// it is off the original deletes both speed-limit values, so an off
-    /// limiter never leaves a rate behind.
-    pub speed_limiter_on: bool,
-    /// Files downloaded at the same time from one queue.
-    pub max_simultaneous: u32,
-    /// "Automatically start downloading the following extensions"
-    pub auto_start_types: String,
+    pub limiter_on: bool,
+    pub limiter_kb: u32,
+    pub limiter_at_startup: bool,
+    pub auto_types: String,
+    pub monitor_clipboard: bool,
     pub categories: Vec<Category>,
-    pub scheduler: Scheduler,
+    pub show_file_info: bool,
+    pub show_complete: bool,
+    pub duplicate: Duplicate,
+    pub server_date: bool,
+    pub user_agent: String,
+    pub proxy_on: bool,
+    pub proxy: String,
+    pub confirm_delete: bool,
+    /// The browser window was shown once by itself.
+    pub browsers_shown: bool,
+    pub queues: Vec<Queue>,
+    pub columns: Vec<Column>,
+    pub sort: Option<(Col, bool)>,
+    pub show_tree: bool,
+    pub large_buttons: bool,
+    pub dark: bool,
+    pub language: String,
 }
 
-impl Default for Config {
+pub const AUTO_TYPES: &str = "3GP 7Z AAC ACE AIF APK ARJ ASF AVI BIN BZ2 EXE GZ GZIP IMG ISO LZH M4A M4V MKV MOV MP3 MP4 MPA MPE MPEG MPG MSI MSU OGG OGV PDF PLJ PPS PPT QT R0* R1* RA RAR RM SEA SIT SITX TAR TIF TIFF WAV WMA WMV Z ZIP";
+
+impl Default for Settings {
     fn default() -> Self {
-        let dir = default_download_dir();
+        let dir = dirs::download_dir()
+            .or_else(|| dirs::home_dir().map(|h| h.join("Downloads")))
+            .unwrap_or_else(|| PathBuf::from("."));
+        let vietnamese = sys_locale::get_locale().is_some_and(|l| l.starts_with("vi"));
         Self {
             categories: default_categories(&dir),
             download_dir: dir,
-            max_connections: 8,
-            max_connections_per_server: 8,
-            server_connection_caps: Default::default(),
-            // FUN_00595410 (0x595410) / FUN_005ad2e0 (0x5ad2e0): 300 s while the
-            // connection waits for the server, 30 s once data flows.
-            connect_timeout_s: crate::engine::wait_seconds(true),
-            idle_timeout_s: crate::engine::wait_seconds(false),
+            max_connections: 8, // when nothing is saved yet
+            server_limits: Vec::new(),
+            connect_timeout_s: 300,
+            idle_timeout_s: 30,
             max_retries: 3,
-            speed_limit_bps: 0,
-            speed_limiter_on: false,
-            max_simultaneous: 1,
-            auto_start_types: "3GP 7Z AAC ACE AIF APK ARJ ASF AVI BIN BZ2 EXE GZ GZIP IMG ISO LZH M4A M4V MKV MOV MP3 MP4 MPA MPE MPEG MPG MSI MSU OGG OGV PDF PLJ PPS PPT QT RA RAR RM RAR SIT SITX SEA ACE DOC DOCX XLS XLSX PPTX TSV WAV WMA WMV WEBM ZIP".to_string(),
-            scheduler: Scheduler::default(),
+            limiter_on: false,
+            limiter_kb: 10,
+            limiter_at_startup: false,
+            auto_types: AUTO_TYPES.into(),
+            monitor_clipboard: false,
+            show_file_info: true,
+            show_complete: true,
+            duplicate: Duplicate::Ask,
+            server_date: false,
+            user_agent: format!("Mozilla/5.0 (compatible; InternetGrabber/{})", env!("CARGO_PKG_VERSION")),
+            proxy_on: false,
+            proxy: String::new(),
+            confirm_delete: true,
+            browsers_shown: false,
+            queues: default_queues(),
+            columns: default_columns(),
+            sort: None,
+            show_tree: true,
+            large_buttons: true,
+            dark: false,
+            language: if vietnamese { "vi" } else { "en" }.into(),
         }
     }
-}
-
-pub fn default_download_dir() -> String {
-    if let Ok(home) = std::env::var("USERPROFILE") {
-        return format!("{}\\Downloads", home);
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        return format!("{}/Downloads", home);
-    }
-    ".".to_string()
 }
 
 pub fn config_dir() -> PathBuf {
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        return PathBuf::from(appdata).join("InternetGrabber");
+    // Another place for the settings and the list, for example on a USB stick.
+    if let Some(dir) = std::env::var_os("INTERNETGRABBER_HOME") {
+        return dir.into();
     }
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-        return PathBuf::from(xdg).join("internetgrabber");
-    }
-    PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into())).join(".config/internetgrabber")
+    dirs::config_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("InternetGrabber")
 }
 
-impl Config {
+/// Writes through a temporary file, so a crash never leaves half a file.
+fn write_json<T: Serialize>(name: &str, value: &T) {
+    let dir = config_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(text) = serde_json::to_string_pretty(value) {
+        let tmp = dir.join(format!("{name}.new"));
+        if std::fs::write(&tmp, text).is_ok() {
+            let _ = std::fs::rename(&tmp, dir.join(name));
+        }
+    }
+}
+
+/// Held by the program while it is open.
+pub struct OnlyOne(#[allow(dead_code)] std::fs::File);
+
+/// `None` when the program is open already. That one then gets the link (or an
+/// empty line, which only brings its window to the front).
+pub fn only_one(link: Option<&str>) -> Option<OnlyOne> {
+    let dir = config_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let Ok(file) = std::fs::File::create(dir.join("open.lock")) else { return None };
+    match file.try_lock() {
+        Err(std::fs::TryLockError::WouldBlock) => {
+            let links = link.map(|url| Link { url: url.into(), ..Default::default() });
+            leave(&Incoming { links: links.into_iter().collect(), ..Default::default() });
+            None
+        }
+        _ => Some(OnlyOne(file)),
+    }
+}
+
+/// Whether a window of the program is open.
+pub fn is_open() -> bool {
+    std::fs::File::open(config_dir().join("open.lock"))
+        .is_ok_and(|f| matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
+}
+
+/// A link from outside: a browser, or a second start of the program.
+#[derive(Clone, Default, Serialize, Deserialize, Debug, PartialEq)]
+#[serde(default)]
+pub struct Link {
+    pub url: String,
+    pub name: String,
+    pub referer: String,
+    pub cookie: String,
+}
+
+#[derive(Default, Serialize, Deserialize, Debug, PartialEq)]
+#[serde(default)]
+pub struct Incoming {
+    pub links: Vec<Link>,
+    pub user_agent: String,
+}
+
+/// Leaves links for the open window. Cookies may be among them, so only this
+/// user can read the file, and it is gone once the window has read it.
+pub fn leave(what: &Incoming) -> bool {
+    let dir = config_dir().join("incoming");
+    let Ok(text) = serde_json::to_vec(what) else { return false };
+    if std::fs::create_dir_all(&dir).is_err() {
+        return false;
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let name = format!("{stamp:020}-{}", std::process::id());
+    let new = dir.join(format!("{name}.new"));
+    let mut open = std::fs::OpenOptions::new();
+    open.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+    open.open(&new).and_then(|mut f| std::io::Write::write_all(&mut f, &text)).is_ok()
+        && std::fs::rename(&new, dir.join(format!("{name}.json"))).is_ok()
+}
+
+/// Takes what was left, oldest first.
+pub fn incoming() -> Vec<Incoming> {
+    let Ok(dir) = std::fs::read_dir(config_dir().join("incoming")) else { return Vec::new() };
+    let mut files: Vec<PathBuf> = dir
+        .filter_map(|e| Some(e.ok()?.path()))
+        .filter(|p| p.extension().is_some_and(|e| e == "json"))
+        .collect();
+    files.sort();
+    files
+        .iter()
+        .filter_map(|p| {
+            let bytes = std::fs::read(p).ok()?;
+            std::fs::remove_file(p).ok()?;
+            serde_json::from_slice(&bytes).ok()
+        })
+        .collect()
+}
+
+impl Settings {
     pub fn load() -> Self {
-        let path = config_dir().join("config.json");
-        let mut cfg: Config = match std::fs::read_to_string(&path) {
-            Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
-            Err(_) => Config::default(),
-        };
-        // FUN_005c0440 (0x5c0440) reads the switch first and the rate only when
-        // that value exists, so a rate saved without its switch never throttles.
-        let switch = if cfg.speed_limiter_on { Some(1) } else { None };
-        cfg.apply_saved_speed_limit(switch, Some(cfg.speed_limit_bps));
-        cfg
+        let mut s: Settings = std::fs::read_to_string(config_dir().join("settings.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default();
+        s.repair();
+        if s.limiter_at_startup {
+            s.limiter_on = true;
+        }
+        s
+    }
+
+    /// Puts back anything a hand-edited or older file is missing.
+    pub fn repair(&mut self) {
+        for q in default_queues().into_iter().rev() {
+            if !self.queues.iter().any(|x| x.id == q.id) {
+                self.queues.insert(0, q);
+            }
+        }
+        if !self.categories.iter().any(|c| c.name == GENERAL) {
+            self.categories.push(Category {
+                name: GENERAL.into(),
+                folder: self.download_dir.clone(),
+                ..Default::default()
+            });
+        }
+        for c in default_columns() {
+            if !self.columns.iter().any(|x| x.col == c.col) {
+                self.columns.push(c);
+            }
+        }
+        self.max_connections = self.max_connections.clamp(1, 32);
     }
 
     pub fn save(&self) {
-        let dir = config_dir();
-        let _ = std::fs::create_dir_all(&dir);
-        // FUN_005c03c0 (0x5c03c0) deletes both speed-limit values while the
-        // limiter is off, so an off limiter must not leave a rate behind.
-        let mut out = self.clone();
-        if self.saved_speed_limit().is_none() {
-            out.speed_limit_bps = 0;
-        }
-        if let Ok(text) = serde_json::to_string_pretty(&out) {
-            let _ = std::fs::write(dir.join("config.json"), text);
-        }
+        write_json("settings.json", self);
     }
 
-    /// Drops every learned per-server cap, the delete side of FUN_00502ba0
-    /// (0x502ba0) applied to the whole list.
-    pub fn forget_all_server_caps(&mut self) {
-        let keys: Vec<String> = self.server_connection_caps.keys().cloned().collect();
-        for key in keys {
-            self.forget_server_cap(&key);
-        }
+    pub fn queue(&self, id: u32) -> Option<&Queue> {
+        self.queues.iter().find(|q| q.id == id)
     }
 
-    pub fn category_folder(&self, category: &str) -> PathBuf {
-        folder_for(&self.categories, category)
+    pub fn category_for(&self, url: &str, name: &str) -> String {
+        let ext = extension(name);
+        let host = host_of(url);
+        self.categories
+            .iter()
+            .filter(|c| c.name != GENERAL && !ext.is_empty())
+            .find(|c| {
+                c.mask.split_whitespace().any(|m| wildcard(m, &ext))
+                    && (!c.sites_only || c.sites.split_whitespace().any(|s| wildcard(s, &host)))
+            })
+            .map_or_else(|| GENERAL.to_string(), |c| c.name.clone())
     }
 
-    pub fn connections(&self) -> u32 {
-        self.max_connections
-            .min(self.max_connections_per_server)
+    pub fn folder_for(&self, category: &str) -> PathBuf {
+        self.categories
+            .iter()
+            .find(|c| c.name == category)
+            .map_or_else(|| self.download_dir.clone(), |c| c.folder.clone())
+    }
+
+    /// The default number, or the one set for this server under "Exceptions"
+    /// (the exceptions table in Options).
+    pub fn connections_for(&self, url: &str) -> u32 {
+        let host = host_of(url);
+        let scheme = url.split_once("://").map_or("", |(s, _)| s).to_ascii_lowercase();
+        self.server_limits
+            .iter()
+            .find(|l| {
+                let server = l.server.trim().trim_end_matches('/');
+                match server.split_once("://") {
+                    Some((s, h)) => s.eq_ignore_ascii_case(&scheme) && wildcard(h, &host),
+                    None => wildcard(server, &host),
+                }
+            })
+            .map_or(self.max_connections, |l| l.connections)
             .clamp(1, 32)
     }
 
-    /// The cap the original keeps per server (`MCN\<scheme>://<host>`), or none.
-    pub fn server_cap(&self, url: &str) -> Option<u32> {
-        let key = scheme_host(url)?;
-        self.server_connection_caps.get(&key).copied()
+    pub fn is_auto_type(&self, name: &str) -> bool {
+        let ext = extension(name);
+        !ext.is_empty() && self.auto_types.split_whitespace().any(|m| wildcard(m, &ext))
     }
-
-    /// Connections this download is allowed: the general numbers, further cut
-    /// by the per-server cap when the original has learned one for that host.
-    pub fn connections_for(&self, url: &str) -> u32 {
-        let base = self.connections();
-        match self.server_cap(url) {
-            Some(cap) => base.min(cap.clamp(1, 32)).max(1),
-            None => base,
-        }
-    }
-
-    /// Records the number of connections a host last tolerated, the way
-    /// FUN_00503180 (0x503180) writes the DWORD `number` under
-    /// `Software\DownloadManager\MCN\<scheme>://<host>`.
-    pub fn record_server_cap(&mut self, url: &str, number: u32) {
-        if let Some(key) = scheme_host(url) {
-            self.server_connection_caps.insert(key, number.clamp(1, 32));
-        }
-    }
-
-    /// Forgets a host's cap, the way FUN_00502ba0 (0x502ba0) deletes the MCN
-    /// subkey named `<scheme>://<host>`.
-    pub fn forget_server_cap(&mut self, url: &str) {
-        if let Some(key) = scheme_host(url) {
-            self.server_connection_caps.remove(&key);
-        }
-    }
-
-    /// The rate the limiter should actually enforce: nothing while the switch
-    /// is off, whatever the stored rate says.
-    pub fn effective_speed_limit(&self) -> u64 {
-        if self.speed_limiter_on {
-            self.speed_limit_bps
-        } else {
-            0
-        }
-    }
-
-    /// What the original writes when the limiter is saved (FUN_005c03c0,
-    /// 0x5c03c0): the 4-byte switch `bUseSpeedLimiter` and the 8-byte rate
-    /// `psnSpeedLimit` (stored as type 0, REG_NONE) — both, and only while the
-    /// limiter is on. `None` means the original deletes both values instead,
-    /// which is what an off limiter leaves behind.
-    pub fn saved_speed_limit(&self) -> Option<(u32, u64)> {
-        if self.speed_limiter_on {
-            Some((1, self.speed_limit_bps))
-        } else {
-            None
-        }
-    }
-
-    /// The load side (FUN_005c0440, 0x5c0440): the switch is read first and the
-    /// rate only when that switch value exists, so a rate with no switch is
-    /// ignored. A missing switch leaves the limiter off.
-    pub fn apply_saved_speed_limit(&mut self, switch: Option<u32>, rate: Option<u64>) {
-        match switch {
-            Some(on) => {
-                self.speed_limiter_on = on != 0;
-                if let Some(bps) = rate {
-                    self.speed_limit_bps = bps;
-                }
-            }
-            None => {
-                self.speed_limiter_on = false;
-            }
-        }
-    }
-
-    /// Writes the queue schedule files the original keeps next to its settings
-    /// (`%s\Scheduler\q_%s.dt`, 0x781b40).
-    pub fn write_queue_schedules(&self) {
-        let dir = config_dir().join("Scheduler");
-        let _ = std::fs::create_dir_all(&dir);
-        let text = dt_text(&self.scheduler.day_numbers());
-        for queue in 1..=2u32 {
-            let _ = std::fs::write(dir.join(format!("q_{}.dt", queue)), &text);
-        }
-    }
-
-    /// Reads a queue schedule file back, when one exists.
-    pub fn read_queue_schedule(&self, queue: u32) -> Option<Vec<i64>> {
-        let path = config_dir()
-            .join("Scheduler")
-            .join(format!("q_{}.dt", queue));
-        let text = std::fs::read_to_string(path).ok()?;
-        Some(parse_dt_text(&text))
-    }
-}
-
-/// A queue's schedule file is a space separated list of decimal integers:
-/// FUN_004a17d0 (0x4a17d0) writes `<base>\Scheduler\q_<n>.dt` that way and
-/// FUN_004a2280 (0x4a2280) reads it back by scanning every space separated
-/// field with `sscanf("%ld")`.
-pub fn dt_text(numbers: &[i64]) -> String {
-    numbers
-        .iter()
-        .map(|n| n.to_string())
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-pub fn parse_dt_text(text: &str) -> Vec<i64> {
-    text.split_whitespace().filter_map(|f| f.parse().ok()).collect()
-}
-
-/// The scheme numbers the original uses when it files a server's connection
-/// cap (FUN_00503180, 0x503180): it turns the number into a prefix and writes
-/// `MCN\<prefix><host>`. The table read out of the code is 0 ftp://,
-/// 1 http://, 2 https://, 4 rtmp://, 5 rtmpt://, and every other number falls
-/// through to mms://.
-pub fn scheme_number(scheme: &str) -> u32 {
-    match scheme.to_ascii_lowercase().as_str() {
-        "ftp" => 0,
-        "http" => 1,
-        "https" => 2,
-        "rtmp" => 4,
-        "rtmpt" => 5,
-        _ => 3, // mms:// and the fallback branch of 0x503180
-    }
-}
-
-/// The prefix a scheme number stands for, in the original's own order.
-pub fn scheme_prefix(number: u32) -> &'static str {
-    match number {
-        0 => "ftp://",
-        1 => "http://",
-        2 => "https://",
-        4 => "rtmp://",
-        5 => "rtmpt://",
-        _ => "mms://",
-    }
-}
-
-/// `scheme://host` for a URL, the key the original files a server's cap under.
-pub fn scheme_host(url: &str) -> Option<String> {
-    let (scheme, rest) = url.split_once("://")?;
-    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if host.is_empty() {
-        return None;
-    }
-    // The original builds this name from the scheme number's prefix, so a
-    // scheme outside its table is filed under mms:// as well.
-    Some(format!(
-        "{}{}",
-        scheme_prefix(scheme_number(scheme)),
-        host.to_ascii_lowercase()
-    ))
 }
 
 // ---------------------------------------------------------------------------
 // Download entries
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Status {
-    Queued,
-    Connecting,
-    Downloading,
-    Stopped,
-    Complete,
-    Failed,
-}
-
-impl Status {
-    #[allow(dead_code)]
-    pub fn label(self) -> &'static str {
-        match self {
-            Status::Queued => "Queued",
-            Status::Connecting => "Connecting...",
-            Status::Downloading => "Downloading",
-            Status::Stopped => "Stopped",
-            Status::Complete => "Complete",
-            Status::Failed => "Error",
-        }
-    }
-    pub fn is_active(self) -> bool {
-        matches!(self, Status::Connecting | Status::Downloading)
-    }
-}
-
-/// One byte range of the file. `end` is inclusive, `done` counts bytes
-/// already written inside that range.
-#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+/// One byte range of the file. `end` is inclusive, `done` counts the bytes
+/// already on disk from `start`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Segment {
     pub start: u64,
     pub end: u64,
     pub done: u64,
+    /// The connection filling it right now.
+    #[serde(skip)]
+    pub owner: Option<usize>,
 }
 
 impl Segment {
-    pub fn len(&self) -> u64 {
-        self.end.saturating_sub(self.start) + 1
+    pub fn pos(&self) -> u64 {
+        self.start + self.done
     }
     pub fn remaining(&self) -> u64 {
-        self.len().saturating_sub(self.done)
+        (self.end + 1).saturating_sub(self.pos())
     }
 }
 
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
-pub struct PartMeta {
-    pub url: String,
-    pub total: u64,
-    pub resumable: bool,
-    pub connections: u32,
-    pub segments: Vec<Segment>,
-}
-
-/// State shared between the window and the worker threads.
-pub struct Shared {
-    pub total: AtomicU64,
-    pub done: AtomicU64,
-    pub status: Mutex<Status>,
-    pub segments: Mutex<Vec<Segment>>,
-    pub cancel: AtomicBool,
-    pub connections: AtomicU32,
-    pub error: Mutex<Option<String>>,
-    pub rate_bps: AtomicU64,
-    pub resumable: AtomicBool,
-}
-
-impl Shared {
-    pub fn new() -> Self {
-        Self {
-            total: AtomicU64::new(0),
-            done: AtomicU64::new(0),
-            status: Mutex::new(Status::Queued),
-            segments: Mutex::new(Vec::new()),
-            cancel: AtomicBool::new(false),
-            connections: AtomicU32::new(0),
-            error: Mutex::new(None),
-            rate_bps: AtomicU64::new(0),
-            resumable: AtomicBool::new(false),
-        }
-    }
-    pub fn status(&self) -> Status {
-        *self.status.lock().unwrap()
-    }
-    pub fn set_status(&self, s: Status) {
-        *self.status.lock().unwrap() = s;
-    }
-}
-
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Item {
     pub id: u64,
     pub url: String,
@@ -532,229 +546,349 @@ pub struct Item {
     pub folder: PathBuf,
     pub category: String,
     pub description: String,
-    pub queue: String,
-    pub added: String,
-    pub shared: std::sync::Arc<Shared>,
+    pub referer: String,
+    pub login: String,
+    /// Kept in memory only.
+    #[serde(skip)]
+    pub password: String,
+    /// The browser's sign-in for this file; kept in memory only too.
+    #[serde(skip)]
+    pub cookie: String,
+    /// The browser the link came from; empty for this program's own name.
+    pub user_agent: String,
+    pub queue: Option<u32>,
+    pub complete: bool,
+    pub overwrite: bool,
+    /// 0 while the size is unknown.
+    pub total: u64,
+    pub segments: Vec<Segment>,
+    pub resumable: Option<bool>,
+    pub etag: String,
+    pub last_modified: String,
+    pub added: i64,
+    pub last_try: i64,
+    pub error: String,
+    pub fails: u32,
+    /// This file's own speed limit in KB/sec.
+    pub limit_on: bool,
+    pub limit_kb: u32,
+    pub limit_keep: bool,
+
+    #[serde(skip)]
+    pub run: Option<Arc<Run>>,
+    /// Smoothed bytes per second, kept by the window.
+    #[serde(skip)]
+    pub rate: f64,
+    #[serde(skip)]
+    pub last_done: u64,
+    #[serde(skip)]
+    pub started_by_queue: bool,
 }
 
 impl Item {
-    pub fn new(id: u64, url: &str, category: &str, folder: PathBuf, queue: &str) -> Self {
-        let file_name = file_name_from_url(url);
-        Self {
-            id,
-            url: url.to_string(),
-            file_name,
-            folder,
-            category: category.to_string(),
-            description: String::new(),
-            queue: queue.to_string(),
-            added: now_clock(),
-            shared: std::sync::Arc::new(Shared::new()),
+    pub fn active(&self) -> bool {
+        self.run.is_some()
+    }
+
+    pub fn done(&self) -> u64 {
+        match &self.run {
+            Some(run) => run.done(),
+            None if self.complete => self.total,
+            None => self.segments.iter().map(|s| s.done).sum(),
         }
     }
 
-    pub fn data_path(&self) -> PathBuf {
-        self.folder.join(format!("{}.idmpart", self.file_name))
+    pub fn progress(&self) -> f32 {
+        if self.complete {
+            1.0
+        } else if self.total == 0 {
+            0.0
+        } else {
+            (self.done() as f64 / self.total as f64).clamp(0.0, 1.0) as f32
+        }
     }
-    pub fn meta_path(&self) -> PathBuf {
-        self.folder.join(format!("{}.idmpart.json", self.file_name))
-    }
-    pub fn final_path(&self) -> PathBuf {
+
+    pub fn path(&self) -> PathBuf {
         self.folder.join(&self.file_name)
     }
 
-    pub fn total(&self) -> u64 {
-        self.shared.total.load(std::sync::atomic::Ordering::Relaxed)
+    pub fn part_path(&self) -> PathBuf {
+        part_path(&self.folder, &self.file_name)
     }
-    pub fn done(&self) -> u64 {
-        self.shared.done.load(std::sync::atomic::Ordering::Relaxed)
-    }
-    pub fn progress(&self) -> f32 {
-        let total = self.total();
-        if total == 0 {
-            0.0
+
+    pub fn seconds_left(&self) -> Option<u64> {
+        if self.active() && self.total > 0 && self.rate > 1.0 {
+            Some((self.total.saturating_sub(self.done()) as f64 / self.rate) as u64)
         } else {
-            (self.done() as f32 / total as f32).clamp(0.0, 1.0)
+            None
         }
     }
-    pub fn rate(&self) -> u64 {
-        self.shared.rate_bps.load(std::sync::atomic::Ordering::Relaxed)
-    }
-    pub fn connections(&self) -> u32 {
-        self.shared
-            .connections
-            .load(std::sync::atomic::Ordering::Relaxed)
-    }
-    pub fn status(&self) -> Status {
-        self.shared.status()
-    }
-    pub fn set_status(&self, s: Status) {
-        self.shared.set_status(s);
-    }
 }
 
-pub fn file_name_from_url(url: &str) -> String {
-    let no_frag = url.split('#').next().unwrap_or(url);
-    let no_query = no_frag.split('?').next().unwrap_or(no_frag);
-    let last = no_query.trim_end_matches('/').rsplit('/').next().unwrap_or("");
-    let decoded = percent_decode(last);
-    let name = decoded.trim();
-    if name.is_empty() {
-        return "download".to_string();
+pub fn part_path(folder: &Path, name: &str) -> PathBuf {
+    folder.join(format!("{name}.part"))
+}
+
+#[derive(Deserialize)]
+struct OldItem {
+    url: String,
+    file_name: String,
+    folder: String,
+    category: String,
+    #[serde(default)]
+    description: String,
+    status: String,
+}
+
+pub fn load_items() -> Vec<Item> {
+    if let Ok(text) = std::fs::read_to_string(config_dir().join("downloads.json")) {
+        return serde_json::from_str(&text).unwrap_or_default();
     }
-    // Keep the name usable on every platform.
-    let cleaned: String = name
-        .chars()
-        .map(|c| match c {
-            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
-            c if (c as u32) < 0x20 => '_',
-            c => c,
+    // First start after version 0.1, which kept its list in another file (and
+    // wrote its sample rows there too: those point at example.* hosts).
+    let Ok(text) = std::fs::read_to_string(config_dir().join("list.json")) else {
+        return Vec::new();
+    };
+    let old: Vec<OldItem> = serde_json::from_str(&text).unwrap_or_default();
+    old.into_iter()
+        .filter(|o| !host_of(&o.url).contains("example."))
+        .enumerate()
+        .map(|(i, o)| {
+            let mut item = Item {
+                id: i as u64 + 1,
+                url: o.url,
+                file_name: o.file_name,
+                folder: o.folder.into(),
+                category: o.category,
+                description: o.description,
+                added: now(),
+                ..Default::default()
+            };
+            if o.status == "Complete" {
+                if let Ok(meta) = std::fs::metadata(item.path()) {
+                    item.complete = true;
+                    item.total = meta.len();
+                }
+            }
+            item
+        })
+        .collect()
+}
+
+pub fn save_items(items: &[Item]) {
+    let rows: Vec<Item> = items
+        .iter()
+        .map(|i| {
+            let mut row = i.clone();
+            if let Some(run) = &i.run {
+                run.copy_into(&mut row);
+            }
+            row
         })
         .collect();
-    let trimmed = cleaned.trim_matches('.').to_string();
-    if trimmed.is_empty() {
-        "download".to_string()
-    } else {
-        trimmed
-    }
+    write_json("downloads.json", &rows);
 }
 
-fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+// ---------------------------------------------------------------------------
+// File names
+// ---------------------------------------------------------------------------
+
+/// Makes a name from the internet safe to use as a file name on all three
+/// systems: no folders, no reserved characters, no reserved Windows names.
+pub fn clean_name(name: &str) -> String {
+    let last = name.rsplit(['/', '\\']).next().unwrap_or("");
+    let cleaned: String = last
+        .chars()
+        .map(|c| if c.is_control() || "<>:\"|?*".contains(c) { '_' } else { c })
+        .collect();
+    let mut out = cleaned.trim().trim_matches('.').trim().to_string();
+    while out.len() > 200 {
+        // Shorten the stem and keep the extension.
+        let ext = extension(&out);
+        let cut = if ext.is_empty() { out.len() } else { out.len() - ext.len() - 1 };
+        let mut stem = out[..cut].to_string();
+        stem.pop();
+        out = if ext.is_empty() { stem } else { format!("{stem}.{ext}") };
+    }
+    let stem = out.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.ends_with(|c: char| c.is_ascii_digit()));
+    if reserved {
+        out.insert(0, '_');
+    }
+    if out.is_empty() {
+        out = "download".into();
+    }
+    out
+}
+
+pub fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
-            if let Ok(v) = u8::from_str_radix(hex, 16) {
+    while i < b.len() {
+        let hex = (b[i] == b'%' && i + 2 < b.len() + 0)
+            .then(|| std::str::from_utf8(&b[i + 1..i + 3]).ok())
+            .flatten()
+            .and_then(|h| u8::from_str_radix(h, 16).ok());
+        match hex {
+            Some(v) => {
                 out.push(v);
                 i += 3;
-                continue;
+            }
+            None => {
+                out.push(b[i]);
+                i += 1;
             }
         }
-        out.push(bytes[i]);
-        i += 1;
     }
-    String::from_utf8_lossy(&out).to_string()
+    String::from_utf8_lossy(&out).into_owned()
 }
 
-pub fn now_clock() -> String {
-    // Local time is unavailable without extra crates, so a monotonic-free
-    // wall clock is built from the system time in UTC.
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    format_clock(now as i64)
+pub fn name_from_url(url: &str) -> String {
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    let path = path.split_once("://").map_or(path, |(_, r)| r);
+    let last = path.split_once('/').map_or("", |(_, p)| p.rsplit('/').next().unwrap_or(""));
+    clean_name(&percent_decode(last))
 }
 
-pub fn format_clock(secs: i64) -> String {
-    let secs = if secs < 0 { 0 } else { secs };
-    let days = secs / 86400;
-    let rem = secs % 86400;
-    let h = rem / 3600;
-    let m = (rem % 3600) / 60;
-    // Days since 1970-01-01, civil-from-days conversion.
-    let (y, mo, d) = civil_from_days(days);
-    format!("{:02}/{:02}/{:04} {:02}:{:02}", d, mo, y, h, m)
-}
-
-/// Howard Hinnant's civil_from_days.
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719468;
-    let era = if z >= 0 { z } else { z - 146096 } / 146097;
-    let doe = (z - era * 146097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    (if m <= 2 { y + 1 } else { y }, m, d)
-}
-
-pub fn format_size(bytes: u64) -> String {
-    if bytes == 0 {
-        return "?".to_string();
+/// `name.zip`, `name_2.zip`, `name_3.zip`… the first one nobody uses.
+pub fn numbered_name(name: &str, taken: impl Fn(&str) -> bool) -> String {
+    if !taken(name) {
+        return name.into();
     }
-    let units = ["Bytes", "KB", "MB", "GB", "TB"];
-    let mut value = bytes as f64;
-    let mut unit = 0;
-    while value >= 1024.0 && unit + 1 < units.len() {
-        value /= 1024.0;
-        unit += 1;
+    let ext = extension(name);
+    let stem = if ext.is_empty() { name } else { &name[..name.len() - ext.len() - 1] };
+    let dot = if ext.is_empty() { "" } else { &name[stem.len()..] };
+    (2..)
+        .map(|n| format!("{stem}_{n}{dot}"))
+        .find(|n| !taken(n))
+        .unwrap()
+}
+
+/// Every http(s) address in a text, in order, without repeats.
+pub fn find_urls(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for word in text.split(|c: char| c.is_whitespace() || "\"'<>".contains(c)) {
+        let word = word.trim_end_matches([',', ';', ')']);
+        if is_url(word) && !out.iter().any(|u| u == word) {
+            out.push(word.to_string());
+        }
     }
-    if unit == 0 {
-        format!("{} {}", bytes, units[0])
+    out
+}
+
+pub fn is_url(text: &str) -> bool {
+    let t = text.trim();
+    let lower = t.get(..8).unwrap_or(t).to_ascii_lowercase();
+    (lower.starts_with("http://") || lower.starts_with("https://"))
+        && !host_of(t).is_empty()
+        && !t.contains(char::is_whitespace)
+}
+
+// ---------------------------------------------------------------------------
+// Batch download: one asterisk becomes a number or a letter (dialog 226)
+// ---------------------------------------------------------------------------
+
+pub fn batch_urls(pattern: &str, letters: bool, from: &str, to: &str, size: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    if !pattern.contains('*') {
+        return out;
+    }
+    if letters {
+        let (Some(a), Some(b)) = (from.chars().next(), to.chars().next()) else {
+            return out;
+        };
+        if a.is_ascii_alphabetic() && b.is_ascii_alphabetic() {
+            for c in a..=b {
+                if c.is_ascii_alphabetic() {
+                    out.push(pattern.replacen('*', &c.to_string(), 1));
+                }
+            }
+        }
+    } else if let (Ok(a), Ok(b)) = (from.trim().parse::<u64>(), to.trim().parse::<u64>()) {
+        for n in (a..=b).take(10_000) {
+            out.push(pattern.replacen('*', &format!("{n:0size$}"), 1));
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Texts for sizes, speeds and times
+// ---------------------------------------------------------------------------
+
+pub fn now() -> i64 {
+    chrono::Local::now().timestamp()
+}
+
+pub fn date_text(ts: i64) -> String {
+    use chrono::TimeZone;
+    if ts == 0 {
+        return String::new();
+    }
+    match chrono::Local.timestamp_opt(ts, 0) {
+        chrono::LocalResult::Single(t) => t.format("%d/%m/%Y %H:%M").to_string(),
+        _ => String::new(),
+    }
+}
+
+fn scaled(bytes: f64) -> (f64, &'static str) {
+    const UNITS: [&str; 5] = ["Bytes", "KB", "MB", "GB", "TB"];
+    let mut v = bytes;
+    let mut u = 0;
+    while v >= 1024.0 && u + 1 < UNITS.len() {
+        v /= 1024.0;
+        u += 1;
+    }
+    (v, UNITS[u])
+}
+
+pub fn size_text(bytes: u64) -> String {
+    let (v, unit) = scaled(bytes as f64);
+    if unit == "Bytes" {
+        format!("{bytes} Bytes")
     } else {
-        format!("{:.2} {}", value, units[unit])
+        format!("{v:.2} {unit}")
     }
 }
 
-pub fn format_rate(bytes_per_s: u64) -> String {
-    if bytes_per_s == 0 {
-        "".to_string()
+/// 1234567 as "1,234,567".
+pub fn bytes_text(bytes: u64) -> String {
+    let digits = bytes.to_string();
+    let mut out = String::new();
+    for (n, c) in digits.chars().enumerate() {
+        if n > 0 && (digits.len() - n) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+pub fn rate_text(bps: f64) -> String {
+    if bps < 1.0 {
+        return String::new();
+    }
+    let (v, unit) = scaled(bps);
+    if unit == "Bytes" {
+        crate::lang::tf("{} Bytes/sec", &[&(v as u64)])
     } else {
-        format!("{}/sec", format_size(bytes_per_s))
+        crate::lang::tf(&format!("{{}} {unit}/sec"), &[&format!("{v:.2}")])
     }
 }
 
-pub fn format_eta(seconds: f64) -> String {
-    if !seconds.is_finite() || seconds <= 0.0 {
-        return "".to_string();
-    }
-    let s = seconds as u64;
+/// A length of time: hours and minutes, minutes and seconds, or seconds.
+pub fn time_text(s: u64) -> String {
+    use crate::lang::tf;
     if s >= 3600 {
-        format!("{} hr {} min", s / 3600, (s % 3600) / 60)
+        tf("{} hour(s) {} min", &[&(s / 3600), &(s % 3600 / 60)])
     } else if s >= 60 {
-        format!("{} min {} sec", s / 60, s % 60)
+        tf("{} min {} sec", &[&(s / 60), &(s % 60)])
     } else {
-        format!("{} sec", s)
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Saved list (survives restarts so unfinished downloads can resume)
-// ---------------------------------------------------------------------------
-
-#[derive(serde::Serialize, serde::Deserialize)]
-pub struct SavedItem {
-    pub url: String,
-    pub file_name: String,
-    pub folder: String,
-    pub category: String,
-    pub description: String,
-    pub queue: String,
-    pub added: String,
-    pub status: String,
-}
-
-pub fn save_list(items: &[std::sync::Arc<Item>]) {
-    let rows: Vec<SavedItem> = items
-        .iter()
-        .map(|i| SavedItem {
-            url: i.url.clone(),
-            file_name: i.file_name.clone(),
-            folder: i.folder.display().to_string(),
-            category: i.category.clone(),
-            description: i.description.clone(),
-            queue: i.queue.clone(),
-            added: i.added.clone(),
-            status: format!("{:?}", i.status()),
-        })
-        .collect();
-    let dir = config_dir();
-    let _ = std::fs::create_dir_all(&dir);
-    if let Ok(text) = serde_json::to_string_pretty(&rows) {
-        let _ = std::fs::write(dir.join("list.json"), text);
-    }
-}
-
-pub fn load_list() -> Vec<SavedItem> {
-    let path = config_dir().join("list.json");
-    match std::fs::read_to_string(path) {
-        Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
-        Err(_) => Vec::new(),
+        tf("{} sec", &[&s])
     }
 }
 
@@ -762,153 +896,81 @@ pub fn load_list() -> Vec<SavedItem> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn category_ids_match_the_original() {
-        let cats = default_categories("/tmp/dl");
-        let get = |n: &str| cats.iter().find(|c| c.name == n).unwrap().id;
-        assert_eq!(get("General"), 0);
-        assert_eq!(get("Programs"), 1);
-        assert_eq!(get("Music"), 2);
-        assert_eq!(get("Video"), 3);
-        assert_eq!(get("Documents"), 5);
-        assert_eq!(get("Compressed"), 7);
-        // General is the fallback and carries no mask; it is created last.
-        assert_eq!(cats.last().unwrap().name, "General");
-        assert!(cats.last().unwrap().mask.is_empty());
+    fn settings() -> Settings {
+        let mut s = Settings::default();
+        s.categories = default_categories(Path::new("/dl"));
+        s
     }
 
     #[test]
-    fn server_key_is_scheme_and_host_only() {
-        assert_eq!(
-            scheme_host("http://Example.COM:8080/a/b.zip?x=1").as_deref(),
-            Some("http://example.com:8080")
-        );
-        assert_eq!(
-            scheme_host("https://files.example.org/x").as_deref(),
-            Some("https://files.example.org")
-        );
-        assert_eq!(scheme_host("not a url"), None);
+    fn categories_follow_the_file_type() {
+        let s = settings();
+        let cat = |n: &str| s.category_for("https://a.org/x", n);
+        assert_eq!(cat("movie.MKV"), "Video");
+        assert_eq!(cat("part.r01"), "Compressed");
+        assert_eq!(cat("setup.msi"), "Programs");
+        assert_eq!(cat("thesis.pdf"), "Documents");
+        assert_eq!(cat("song.m4a"), "Music");
+        assert_eq!(cat("README"), GENERAL);
+        assert_eq!(s.folder_for("Video"), Path::new("/dl").join("Video"));
+        assert_eq!(s.folder_for(GENERAL), Path::new("/dl"));
     }
 
     #[test]
-    fn per_server_cap_cuts_the_connection_count() {
-        let mut cfg = Config::default();
-        cfg.download_dir = "/tmp/dl".to_string();
-        cfg.max_connections = 8;
-        cfg.max_connections_per_server = 8;
-        assert_eq!(cfg.connections_for("http://a.example/f"), 8);
-
-        cfg.server_connection_caps
-            .insert("http://a.example".to_string(), 2);
-        assert_eq!(cfg.connections_for("http://a.example/f"), 2);
-        // A different host keeps the general number.
-        assert_eq!(cfg.connections_for("http://b.example/f"), 8);
-        // A cap can never drop below one connection or above the ceiling.
-        cfg.server_connection_caps
-            .insert("http://a.example".to_string(), 99);
-        assert_eq!(cfg.connections_for("http://a.example/f"), 8);
-        cfg.server_connection_caps
-            .insert("http://a.example".to_string(), 0);
-        assert_eq!(cfg.connections_for("http://a.example/f"), 1);
+    fn server_exceptions_change_the_connection_count() {
+        let mut s = settings();
+        assert_eq!(s.connections_for("https://a.org/f"), 8);
+        s.server_limits.push(ServerLimit { server: "*.slow.org".into(), connections: 2 });
+        s.server_limits.push(ServerLimit { server: "http://a.org".into(), connections: 1 });
+        assert_eq!(s.connections_for("https://dl.slow.org/f"), 2);
+        assert_eq!(s.connections_for("http://a.org/f"), 1);
+        assert_eq!(s.connections_for("https://a.org/f"), 8);
     }
 
     #[test]
-    fn scheme_numbers_follow_the_original_table() {
-        // FUN_00503180, 0x503180
-        assert_eq!(scheme_number("ftp"), 0);
-        assert_eq!(scheme_number("http"), 1);
-        assert_eq!(scheme_number("HTTPS"), 2);
-        assert_eq!(scheme_number("mms"), 3);
-        assert_eq!(scheme_number("rtmp"), 4);
-        assert_eq!(scheme_number("rtmpt"), 5);
-        assert_eq!(scheme_prefix(0), "ftp://");
-        assert_eq!(scheme_prefix(2), "https://");
-        assert_eq!(scheme_prefix(3), "mms://");
-        assert_eq!(scheme_prefix(5), "rtmpt://");
+    fn schedule_defaults_are_the_originals() {
+        let q = &default_queues()[0];
+        assert_eq!((q.start, q.stop), ((23, 0), (7, 30)));
+        assert_eq!(q.days, [true; 7]);
+        assert_eq!(q.files_at_once, 4);
+        assert!(!q.start_on && !q.stop_on);
     }
 
     #[test]
-    fn a_learned_cap_is_filed_per_scheme_and_host() {
-        let mut cfg = Config::default();
-        cfg.download_dir = "/tmp/dl".to_string();
-        cfg.record_server_cap("https://cdn.example.com/big.iso", 2);
-        assert_eq!(
-            cfg.server_cap("https://cdn.example.com/other"),
-            Some(2)
-        );
-        // Same host, other scheme: a separate entry, as in the registry.
-        assert_eq!(cfg.server_cap("http://cdn.example.com/x"), None);
-        cfg.forget_server_cap("https://cdn.example.com/big.iso");
-        assert_eq!(cfg.server_cap("https://cdn.example.com/big.iso"), None);
+    fn names_from_the_internet_are_safe() {
+        assert_eq!(name_from_url("https://a.org/d/My%20File.zip?x=/y"), "My File.zip");
+        assert_eq!(name_from_url("https://a.org"), "download");
+        assert_eq!(name_from_url("https://a.org/%"), "%");
+        assert_eq!(clean_name("..\\..\\evil.exe"), "evil.exe");
+        assert_eq!(clean_name("../../etc/passwd"), "passwd");
+        assert_eq!(clean_name("con.txt"), "_con.txt");
+        assert_eq!(clean_name("a:b?.txt"), "a_b_.txt");
+        assert!(clean_name(&format!("{}.zip", "ă".repeat(300))).ends_with(".zip"));
     }
 
     #[test]
-    fn the_speed_limiter_is_saved_only_while_it_is_on() {
-        // FUN_005c03c0, 0x5c03c0: both values written when on, both deleted off.
-        let mut cfg = Config::default();
-        cfg.speed_limit_bps = 128 * 1024;
-        cfg.speed_limiter_on = false;
-        assert_eq!(cfg.saved_speed_limit(), None);
-        assert_eq!(cfg.effective_speed_limit(), 0);
-
-        cfg.speed_limiter_on = true;
-        assert_eq!(cfg.saved_speed_limit(), Some((1, 128 * 1024)));
-        assert_eq!(cfg.effective_speed_limit(), 128 * 1024);
+    fn a_taken_name_gets_a_number() {
+        let taken = ["a.zip", "a_2.zip", "b"];
+        let f = |n: &str| numbered_name(n, |x| taken.contains(&x));
+        assert_eq!(f("a.zip"), "a_3.zip");
+        assert_eq!(f("b"), "b_2");
+        assert_eq!(f("c.zip"), "c.zip");
     }
 
     #[test]
-    fn a_saved_rate_without_its_switch_is_ignored() {
-        // FUN_005c0440, 0x5c0440: the switch is read first, the rate only when
-        // that value exists.
-        let mut cfg = Config::default();
-        cfg.speed_limit_bps = 4096;
-        cfg.speed_limiter_on = true;
-        cfg.apply_saved_speed_limit(None, Some(999_999));
-        assert!(!cfg.speed_limiter_on);
-        assert_eq!(cfg.effective_speed_limit(), 0);
-        assert_eq!(cfg.speed_limit_bps, 4096);
-
-        cfg.apply_saved_speed_limit(Some(1), None);
-        assert!(cfg.speed_limiter_on);
-        assert_eq!(cfg.speed_limit_bps, 4096);
-
-        cfg.apply_saved_speed_limit(Some(0), Some(2048));
-        assert!(!cfg.speed_limiter_on);
-        assert_eq!(cfg.speed_limit_bps, 2048);
+    fn batches_replace_the_asterisk() {
+        let n = batch_urls("http://a.org/img*.jpg", false, "1", "3", 3);
+        assert_eq!(n[0], "http://a.org/img001.jpg");
+        assert_eq!(n.len(), 3);
+        let l = batch_urls("http://a.org/*.jpg", true, "a", "c", 1);
+        assert_eq!(l.last().unwrap(), "http://a.org/c.jpg");
+        assert!(batch_urls("http://a.org/x", false, "1", "3", 1).is_empty());
     }
 
     #[test]
-    fn queue_schedule_files_are_space_separated_numbers() {
-        // FUN_004a17d0 writes, FUN_004a2280 reads.
-        let mut s = Scheduler::default();
-        s.set_day_numbers(&[1, 3, 6]);
-        assert_eq!(dt_text(&s.day_numbers()), "1 3 6");
-        let back = parse_dt_text("1 3 6 ");
-        assert_eq!(back, vec![1, 3, 6]);
-        let mut other = Scheduler::default();
-        other.set_day_numbers(&back);
-        assert_eq!(other.days, s.days);
-        // Anything that is not a number is dropped, like a failed sscanf.
-        assert_eq!(parse_dt_text("4  x 5"), vec![4, 5]);
-    }
-
-    #[test]
-    fn queue_schedule_files_round_trip_through_disk() {
-        let dir = std::env::temp_dir().join(format!("ig-q-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        std::env::set_var("APPDATA", &dir);
-        let mut cfg = Config::default();
-        cfg.scheduler.set_day_numbers(&[0, 4]);
-        cfg.write_queue_schedules();
-        let file = dir.join("InternetGrabber").join("Scheduler").join("q_1.dt");
-        assert!(file.exists());
-        assert_eq!(
-            std::fs::read_to_string(&file).unwrap().trim(),
-            "0 4"
-        );
-        assert_eq!(cfg.read_queue_schedule(1), Some(vec![0, 4]));
-        let mut back = Scheduler::default();
-        back.set_day_numbers(&cfg.read_queue_schedule(1).unwrap());
-        assert_eq!(back.days, cfg.scheduler.days);
+    fn addresses_are_found_in_text() {
+        let u = find_urls("see https://a.org/x.zip, and <http://b.org/y> https://a.org/x.zip ftp://c");
+        assert_eq!(u, ["https://a.org/x.zip", "http://b.org/y"]);
+        assert!(!is_url("https://"));
     }
 }

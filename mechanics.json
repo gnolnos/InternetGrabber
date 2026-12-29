@@ -6,27 +6,41 @@
       "group": "network",
       "value": 300,
       "unit": "s",
-      "source": "function 0x595410 line 469 and function 0x5ad2e0 state 6: ((-(uint)(*@+0x14c != 2) & 0xfffffef2) + 300)"
+      "source": "functions 0x595410 and 0x5ad2e0"
     },
     {
       "name": "inactivity timeout",
       "group": "network",
       "value": 30,
       "unit": "s",
-      "source": "function 0x595410, comparison with 0x1e (30); same value in 0x5ad2e0"
+      "source": "function 0x595410, comparison with 0x1e; same in 0x5ad2e0"
     },
     {
       "name": "connection restarts on timeout",
       "group": "network",
       "value": 3,
       "unit": "attempts",
-      "source": "function 0x595410, log strings 0x7ac53c (1), 0x7ac50c (2), 0x7ac458 (3)"
+      "source": "function 0x595410, messages 0x7ac53c, 0x7ac50c, 0x7ac458"
     },
     {
-      "name": "part tail dropped on a restart",
+      "name": "wait before a broken connection is restarted",
       "group": "network",
-      "value": "Truncate file, delete %ld bytes",
-      "source": "log string at 0x7ade34 (2 references), used from 0x5ad2e0 state 6"
+      "value": "on the next timer tick, with no growing wait",
+      "source": "function 0x5ad2e0 restarts right after the timeout check; neither 0x5ad2e0 nor 0x595410 holds a sleep or a backoff, and the program has no 'retry in N seconds' text"
+    },
+    {
+      "name": "timer step this rebuild restarts on",
+      "group": "network",
+      "value": 1,
+      "unit": "s",
+      "estimated": true
+    },
+    {
+      "name": "read size per transfer",
+      "group": "network",
+      "value": 65536,
+      "unit": "bytes",
+      "estimated": true
     },
     {
       "name": "range request for the whole file",
@@ -37,96 +51,100 @@
     {
       "name": "range request for one part",
       "group": "network",
-      "value": "Range: bytes=%I64d-%I64d",
+      "value": "Range: bytes=N-M",
       "source": "format string at 0x7abe54"
     },
     {
       "name": "range request from an offset",
       "group": "network",
-      "value": "Range: bytes=%I64d-",
+      "value": "Range: bytes=N-",
       "source": "format string at 0x7abe3c"
-    },
-    {
-      "name": "range request for the first part",
-      "group": "network",
-      "value": "Range: bytes=0-%I64d",
-      "source": "format string at 0x7abe10"
-    },
-    {
-      "name": "request line template",
-      "group": "network",
-      "value": "%s %s HTTP/1.1\\r\\nHost: %s%s\\r\\nUser-Agent: %s\\r\\nAccept: %s",
-      "source": "format string at 0x7abbe0"
-    },
-    {
-      "name": "resume when the server ignores the range",
-      "group": "network",
-      "value": "one connection from the start",
-      "source": "no resume-refusal string exists in this build; rule follows from the 206/200 answers, wording is this rebuild's own"
     },
     {
       "name": "default connections per download",
       "group": "connections",
       "value": 8,
       "unit": "connections",
-      "estimated": true
+      "source": "function 0x502ee0 when MaxConnectionsNumber (0x79bd94) is missing"
     },
     {
       "name": "maximum connections per download",
       "group": "connections",
       "value": 32,
       "unit": "connections",
-      "estimated": true
+      "source": "function 0x5c05f0, constant 0x20"
     },
     {
-      "name": "per-server connection cap key",
+      "name": "missing bytes per connection",
       "group": "connections",
-      "value": "Software\\DownloadManager\\MCN\\<scheme>://<host>",
-      "source": "format string 0x79be14 (1 code reference), written by function 0x503180; prefix carries the ://, so the format is %s%s"
+      "value": 10240,
+      "unit": "bytes",
+      "source": "function 0x5c05f0, constant 0x2800"
     },
     {
-      "name": "per-server connection cap value name",
+      "name": "smallest stretch worth sharing",
       "group": "connections",
-      "value": "number",
-      "source": "function 0x503180: RegSetValueExA(hKey, \"number\", 0, 4, &value, 4) — 4-byte DWORD"
+      "value": 23363,
+      "unit": "bytes",
+      "source": "function 0x564c10, constant 0x5b43"
     },
     {
-      "name": "scheme numbers used in the cap key",
+      "name": "stretch a free connection helps with",
       "group": "connections",
-      "value": "0 ftp://, 1 http://, 2 https://, 3 (and mms) mms://, 4 rtmp://, 5 rtmpt://",
-      "source": "function 0x503180, number-to-prefix table"
+      "value": "the largest one missing",
+      "source": "function 0x55d5a0"
     },
     {
-      "name": "per-server connection cap is deleted as a whole subkey",
+      "name": "where that stretch is cut",
       "group": "connections",
-      "value": "RegDeleteKeyA(Software\\DownloadManager\\MCN, \"<scheme>://<host>\")",
-      "source": "function 0x502ba0: hashes the key, matches the host part in its {name, hash} list, then deletes that subkey (there is no function at 0x507ba0)"
+      "value": 0.5,
+      "unit": "of its length",
+      "source": "function 0x564c10 at 0x5650fa: end - missing / 2"
     },
     {
-      "name": "start position and progress kept per connection",
+      "name": "exceptions per server are set by the person",
       "group": "connections",
       "value": true,
-      "source": "dialog caption at 0x88d23c (Start positions and download progress by connections)"
-    },
-    {
-      "name": "smallest file worth splitting",
-      "group": "connections",
-      "value": 262144,
-      "unit": "bytes",
-      "estimated": true
+      "source": "functions 0x502ee0 (read), 0x503180 (write), 0x502ba0 (delete); dialog 150"
     },
     {
       "name": "files downloaded at the same time",
       "group": "queue",
-      "value": 1,
+      "value": 4,
       "unit": "files",
+      "source": "function 0x4a2280, for queue IDs below 3"
+    },
+    {
+      "name": "retries for each file",
+      "group": "queue",
+      "value": 10,
+      "unit": "attempts",
+      "estimated": true
+    },
+    {
+      "name": "retries for each file can be set by the person",
+      "group": "queue",
+      "value": true,
+      "source": "caption 'Number of retries for each file if downloading failed :' at 0x89a5e6; no default stored in Software\\DownloadManager\\Queue (FilesAtTheSameTime, queueID) or in 0x52c9e0 / 0x5c0440"
+    },
+    {
+      "name": "a running queue keeps trying a failed file",
+      "group": "queue",
+      "value": "again from the beginning until it succeeds",
+      "source": "the program's own note at 0x798b18"
+    },
+    {
+      "name": "wait before a failed file is tried again",
+      "group": "queue",
+      "value": 5,
+      "unit": "s",
       "estimated": true
     },
     {
       "name": "main queue name",
       "group": "queue",
       "value": "Main download queue",
-      "source": "string at 0x7907a0, registry root Software\\DownloadManager\\Queue"
+      "source": "string at 0x7907a0"
     },
     {
       "name": "second queue name",
@@ -135,107 +153,119 @@
       "source": "string table, Software\\DownloadManager\\Queue"
     },
     {
-      "name": "category masks: Video",
-      "group": "categories",
-      "value": "avi mpg mpe mpeg asf wmv mov qt rm mp4 flv m4v webm ogv ogg mkv ts tsv",
-      "source": ".rdata 0x786370, built by function 0x4cd490"
+      "name": "finished files stay only in periodic queues",
+      "group": "queue",
+      "value": true,
+      "source": "function 0x469f20"
     },
     {
-      "name": "category masks: Programs",
-      "group": "categories",
-      "value": "exe msi",
-      "source": ".rdata 0x7863b8"
+      "name": "start time",
+      "group": "scheduler",
+      "value": "23:00",
+      "source": "function 0x52c9e0"
     },
     {
-      "name": "category masks: Music",
-      "group": "categories",
-      "value": "mp3 wav wma mpa ram ra aac aif m4a tsa",
-      "source": ".rdata 0x7863c0"
+      "name": "stop time",
+      "group": "scheduler",
+      "value": "07:30",
+      "source": "function 0x52c9e0"
     },
     {
-      "name": "category masks: Documents",
-      "group": "categories",
-      "value": "doc pdf ppt pps docx pptx",
-      "source": ".rdata 0x7863e8"
+      "name": "days",
+      "group": "scheduler",
+      "value": "all seven (0x7f)",
+      "source": "function 0x52c9e0"
     },
     {
-      "name": "category masks: Compressed",
+      "name": "start and stop are switched on",
+      "group": "scheduler",
+      "value": false,
+      "source": "function 0x52c9e0"
+    },
+    {
+      "name": "countdown before exit or turning off",
+      "group": "scheduler",
+      "value": 30,
+      "unit": "s",
+      "estimated": true
+    },
+    {
+      "name": "Compressed",
       "group": "categories",
       "value": "zip rar r0* r1* arj gz sit sitx sea ace bz2 7z",
-      "source": ".rdata 0x786404"
+      "source": ".rdata 0x786404, function 0x4cd490"
     },
     {
-      "name": "category fallback",
+      "name": "Documents",
+      "group": "categories",
+      "value": "doc pdf ppt pps docx pptx",
+      "source": ".rdata 0x7863e8, function 0x4cd490"
+    },
+    {
+      "name": "Music",
+      "group": "categories",
+      "value": "mp3 wav wma mpa ram ra aac aif m4a tsa",
+      "source": ".rdata 0x7863c0, function 0x4cd490"
+    },
+    {
+      "name": "Programs",
+      "group": "categories",
+      "value": "exe msi",
+      "source": ".rdata 0x7863b8, function 0x4cd490"
+    },
+    {
+      "name": "Video",
+      "group": "categories",
+      "value": "avi mpg mpe mpeg asf wmv mov qt rm mp4 flv m4v webm ogv ogg mkv ts tsv",
+      "source": ".rdata 0x786370, function 0x4cd490"
+    },
+    {
+      "name": "fallback",
       "group": "categories",
       "value": "General",
-      "source": "function 0x4cd490 (last entry, no mask)"
+      "source": "function 0x4cd490"
     },
     {
-      "name": "category ID numbers",
-      "group": "categories",
-      "value": "General 0, Programs 1, Music 2, Video 3, Documents 5, Compressed 7",
-      "source": "function 0x4cd490, ID value written per category key"
+      "name": "speed limit is on at first",
+      "group": "speed",
+      "value": false,
+      "source": "bUseSpeedLimiter 0x7af308, functions 0x5c03c0 and 0x5c0440"
     },
     {
-      "name": "category storage keys",
-      "group": "categories",
-      "value": "mask, pathW (fallback path), ID, rememberLastPath, sites, forSiteOnly",
-      "source": "function 0x4cd490, key string forSiteOnly at 0x78621c"
+      "name": "speed limit counts per file",
+      "group": "speed",
+      "value": true,
+      "source": "dialog 332, caption of its number field"
+    },
+    {
+      "name": "first speed limit",
+      "group": "speed",
+      "value": 10,
+      "unit": "KBytes/sec",
+      "source": "function 0x53bbf0, 0x2800 bytes when sls_maxSpeed is missing, 0 or less; the per-file number read by 0x5c0440 has no default of its own"
     },
     {
       "name": "list columns",
       "group": "interface",
-      "value": "File Name, Size, Status, Transfer rate, Time left, Description, Q",
-      "source": "captions at 0x796480-0x796700, keys TransferRate/Timeleft/Status/Order"
+      "value": "File Name, Date Added, Q, Size, Status, Time left, Transfer rate, Last Try Date, Description, Save To, Referer",
+      "source": "function 0x4cf370"
     },
     {
-      "name": "speed limit is off by default",
-      "group": "speed",
-      "value": true,
-      "source": "bUseSpeedLimiter 0x7af308, class .?AVCSpeedLimiter@@ 0x872c00"
+      "name": "hidden columns at first",
+      "group": "interface",
+      "value": "Date Added, Save To, Referer",
+      "source": "function 0x4ced30"
     },
     {
-      "name": "speed limit switch and rate names",
-      "group": "speed",
-      "value": "bUseSpeedLimiter (4 bytes), psnSpeedLimit (8 bytes, stored as type 0)",
-      "source": "functions 0x5c03c0 (save) and 0x5c0440 (load)"
+      "name": "time left",
+      "group": "interface",
+      "value": "N sec / N min N sec / N hour(s) N min",
+      "source": "format strings 0x795f58, 0x795f60, 0x795f70"
     },
     {
-      "name": "speed limit turned off means the keys are deleted",
-      "group": "speed",
-      "value": true,
-      "source": "function 0x5c03c0: write both only when +0x18c != 0 && +0x1b8 != 0 (settings loaded, switch on), else RegDeleteValueA both; the rate is not part of the test"
-    },
-    {
-      "name": "scheduler stores a start time per queue",
-      "group": "scheduler",
-      "value": "%s\\Scheduler\\q_%s.dt",
-      "source": "path format string 0x781b40 (2 code references); written by function 0x4a17d0, read by 0x4a2280"
-    },
-    {
-      "name": "queue schedule file format",
-      "group": "scheduler",
-      "value": "space separated decimal integers",
-      "source": "function 0x4a17d0 writes with __wfopen(w+b); function 0x4a2280 reads with __wfopen(rb) and sscanf(\"%ld\") at every space"
-    },
-    {
-      "name": "read size per transfer",
-      "group": "network",
-      "value": 65536,
-      "unit": "bytes",
-      "estimated": true
-    },
-    {
-      "name": "connection count after a busy answer",
-      "group": "connections",
-      "value": "halve 8-4-2-1",
-      "estimated": true
-    },
-    {
-      "name": "waits after the server refuses even one connection",
-      "group": "network",
-      "value": 3,
-      "unit": "attempts",
+      "name": "column widths",
+      "group": "interface",
+      "value": "larger than the original's",
       "estimated": true
     }
   ]

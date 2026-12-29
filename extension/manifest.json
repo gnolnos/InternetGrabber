@@ -1,0 +1,17 @@
+{
+  "manifest_version": 3,
+  "name": "InternetGrabber",
+  "description": "__MSG_description__",
+  "version": "0.3.0",
+  "default_locale": "en",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEApybQxxNnBrk2RKOIyXugxeeeO1BmBVt4cAYXXWvuE6y7jOUQAUILj4YbNtR8rj6CqM8WHMkF048DSfhMq/kFfUgdNfCdwJ8baA07dRHSIAOe99iuR8I8c75jl8STxlsjQXCr0LXgDffUpUhyU4ed7NPfJlEOAv12Y4bVxYUjJ3DUsQS7PWx2p1Rdhss/3HJBX4giPw0d82/XqlJcB2TH6k5yTC2q0rAkQwxnXS3ddZDr5G6FOKxM1t+j+S5tn618RUxf1A5f1+2TtQ6jA7sYI7UM3PLYd2XEaNugQwrouOKxG7kndv+AA43UrTsrzQXMhL9u5iOD5L7ufUtX0d94RQIDAQAB",
+  "minimum_chrome_version": "121",
+  "browser_specific_settings": {
+    "gecko": { "id": "internetgrabber@extension.local", "strict_min_version": "128.0" }
+  },
+  "icons": { "16": "icon16.png", "48": "icon48.png", "128": "icon128.png" },
+  "action": { "default_popup": "popup.html", "default_title": "InternetGrabber" },
+  "background": { "service_worker": "background.js", "scripts": ["background.js"] },
+  "permissions": ["downloads", "contextMenus", "cookies", "nativeMessaging", "storage", "scripting", "webRequest"],
+  "host_permissions": ["http://*/*", "https://*/*"]
+}
