@@ -1,0 +1,84 @@
+# A tag such as v0.3.0 builds the program for every system and publishes it.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, name: windows-x64 }
+          - { os: macos-latest, target: aarch64-apple-darwin, name: macos-arm64 }
+          - { os: macos-latest, target: x86_64-apple-darwin, name: macos-x64 }
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, name: linux-x64 }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      # Windows computers without the Visual C++ files can run it too.
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable && rustup target add ${{ matrix.target }}
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Pack
+        run: |
+          mkdir -p out pack
+          bin=target/${{ matrix.target }}/release
+          zip=InternetGrabber-${{ matrix.name }}
+          case "${{ matrix.name }}" in
+            windows-*)
+              cp $bin/internetgrabber.exe pack/InternetGrabber.exe
+              (cd pack && 7z a ../out/$zip.zip InternetGrabber.exe)
+              ;;
+            macos-*)
+              app=pack/InternetGrabber.app/Contents
+              version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+              mkdir -p $app/MacOS
+              cp $bin/internetgrabber $app/MacOS/
+              printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' \
+                '<plist version="1.0"><dict>' \
+                '<key>CFBundleName</key><string>InternetGrabber</string>' \
+                '<key>CFBundleIdentifier</key><string>org.internetgrabber.app</string>' \
+                '<key>CFBundleExecutable</key><string>internetgrabber</string>' \
+                '<key>CFBundlePackageType</key><string>APPL</string>' \
+                "<key>CFBundleShortVersionString</key><string>$version</string>" \
+                '<key>LSMinimumSystemVersion</key><string>11.0</string>' \
+                '<key>NSHighResolutionCapable</key><true/>' \
+                '</dict></plist>' > $app/Info.plist
+              plutil -lint $app/Info.plist
+              codesign --force --deep --sign - pack/InternetGrabber.app
+              ditto -c -k --keepParent pack/InternetGrabber.app out/$zip.zip
+              ;;
+            linux-*)
+              cp $bin/internetgrabber pack/
+              tar -czf out/$zip.tar.gz -C pack internetgrabber
+              ;;
+          esac
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: out/*
+
+  publish:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - run: gh release create "$GITHUB_REF_NAME" out/* --repo "$GITHUB_REPOSITORY" --prerelease --title "InternetGrabber $GITHUB_REF_NAME" --notes "Bản dùng thử. Cách mở lần đầu nằm trong README."
+        env:
+          GH_TOKEN: ${{ github.token }}

@@ -1,0 +1,8 @@
+{
+  "description": { "message": "Chuyển tệp tải từ trình duyệt sang chương trình InternetGrabber trên máy này." },
+  "download_this": { "message": "Tải bằng InternetGrabber" },
+  "download_all": { "message": "Tải mọi liên kết bằng InternetGrabber" },
+  "take_downloads": { "message": "Nhận tệp tải từ trình duyệt" },
+  "connected": { "message": "Đã kết nối với chương trình." },
+  "not_connected": { "message": "Không thấy chương trình. Hãy mở InternetGrabber một lần rồi thử lại." }
+}
