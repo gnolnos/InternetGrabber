@@ -35,6 +35,7 @@ pub enum Kind {
     Scheduler { queues: Vec<Queue>, current: u32, tab: usize, picked: Option<u64>, new_name: Option<String> },
     Batch { url: String, letters: bool, from: String, to: String, size: u32 },
     Links { rows: Vec<(bool, String)> },
+    Grabber(Box<Grab>),
     Speed { kb: u32, at_startup: bool },
     Delete { ids: Vec<u64>, files: bool, again: bool },
     DeleteDone,
@@ -194,6 +195,112 @@ pub fn batch() -> Kind {
     Kind::Batch { url: String::new(), letters: false, from: "0".into(), to: "100".into(), size: 3 }
 }
 
+/// The window that reads a web page and lists the files it offers.
+pub struct Grab {
+    pub url: String,
+    pub rows: Vec<(bool, String)>,
+    /// The page's own title, once it has been read.
+    pub page: String,
+    pub status: String,
+    pub loading: bool,
+    pub only_files: bool,
+    answer: crate::grab::Answer,
+}
+
+impl Default for Grab {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            rows: Vec::new(),
+            page: String::new(),
+            status: String::new(),
+            loading: false,
+            only_files: true,
+            answer: Arc::default(),
+        }
+    }
+}
+
+impl Grab {
+    pub fn with_url(url: String) -> Self {
+        Self { url, ..Default::default() }
+    }
+
+    fn start(&mut self, app: &App) {
+        let typed = self.url.trim().to_string();
+        let url = if typed.contains("://") { typed } else { format!("https://{typed}") };
+        self.url = url.clone();
+        self.loading = true;
+        self.status = t("Reading the page...").to_string();
+        self.page.clear();
+        self.rows.clear();
+        let answer: crate::grab::Answer = Arc::default();
+        self.answer = answer.clone();
+        let user_agent = app.set.user_agent.clone();
+        let ctx = app.ctx.clone();
+        std::thread::spawn(move || {
+            let read = crate::grab::fetch(&url, &user_agent);
+            *answer.lock().unwrap() = Some(read);
+            ctx.request_repaint();
+        });
+    }
+
+    /// Takes the page once the background read is done.
+    fn take(&mut self) {
+        let Some(read) = self.answer.lock().unwrap().take() else { return };
+        self.loading = false;
+        match read {
+            Ok(page) => {
+                self.page = page.title;
+                self.rows = page
+                    .links
+                    .iter()
+                    .map(|l| {
+                        let name = crate::grab::name_of(&l.url);
+                        let file = !extension(&name).is_empty();
+                        (file, l.url.clone())
+                    })
+                    .collect();
+                let n = self.rows.iter().filter(|r| r.0).count();
+                self.status = if self.rows.is_empty() {
+                    t("No files were found on this page").to_string()
+                } else {
+                    tf("{} files found on the page", &[&n])
+                };
+            }
+            Err(e) => self.status = crate::lang::error(&e),
+        }
+    }
+}
+
+/// The grabber with a page already filled in, for pictures.
+pub fn grabber_sample() -> Kind {
+    let rows = [
+        ("https://files.example.org/films/trailer-1080p.mp4", true),
+        ("https://files.example.org/films/trailer-720p.webm", true),
+        ("https://files.example.org/films/poster.jpg", true),
+        ("https://files.example.org/music/theme.mp3", true),
+        ("https://files.example.org/docs/programme.pdf", true),
+        ("https://example.org/about", false),
+    ];
+    let mut grab = Grab {
+        url: "https://example.org/film-festival".into(),
+        page: "Film festival 2026 - programme and trailers".into(),
+        rows: rows.iter().map(|(u, on)| (*on, u.to_string())).collect(),
+        status: String::new(),
+        loading: false,
+        only_files: true,
+        answer: Arc::default(),
+    };
+    let files = grab
+        .rows
+        .iter()
+        .filter(|r| !extension(&crate::grab::name_of(&r.1)).is_empty())
+        .count();
+    grab.status = tf("{} files found on the page", &[&files]);
+    Kind::Grabber(Box::new(grab))
+}
+
 /// Draws all open dialogs; each returns whether it stays open.
 pub fn show(app: &mut App, ctx: &egui::Context) {
     let mut dialogs = std::mem::take(&mut app.dialogs);
@@ -259,6 +366,7 @@ fn one(app: &mut App, ctx: &egui::Context, d: &mut Dialog, top: bool) -> bool {
         }
         Kind::Batch { url, letters, from, to, size } => batch_dialog(app, ctx, id, top, url, letters, from, to, size),
         Kind::Links { rows } => links(app, ctx, id, top, rows),
+        Kind::Grabber(g) => grabber(app, ctx, id, top, g),
         Kind::Speed { kb, at_startup } => {
             // Dialog 332.
             let (open, done) = dialog(ctx, id, top, t("Speed Limiter settings"), 302.0, 89.0, |f| {
@@ -1330,7 +1438,7 @@ fn schedule_page(f: &mut Form, id: u64, q: &mut Queue) {
             if !on {
                 child.disable();
             }
-            let mut inner = Form { ui: &mut child, origin: f.origin };
+            let mut inner = Form { ui: &mut child, origin: f.origin, k: f.k };
             inner.check(x + 62.0 + col * 74.0, y + row * 12.0, 73.0, 12.0, &mut days[n], t(name));
         }
     };
@@ -1482,8 +1590,71 @@ fn batch_dialog(
     open && done.flatten().is_none()
 }
 
+/// A web page and the files on it: pick which ones to download.
+fn grabber(app: &mut App, ctx: &egui::Context, id: u64, top: bool, g: &mut Grab) -> bool {
+    g.take();
+    let mut load = false;
+    let (open, done) = dialog(ctx, id, top, t("Grab a page"), 430.0, 250.0, |f| {
+        f.text(7.0, 4.0, 36.0, 14.0, t("Address"));
+        let e = f.edit_with(44.0, 4.0, 300.0, 14.0, &mut g.url, |e| e.hint_text("https://"));
+        focus_once(f.ui, id, &e);
+        let can_load = !g.loading && !g.url.trim().is_empty();
+        if f.button_if(can_load, 350.0, 4.0, 60.0, 14.0, t("Load")) {
+            load = true;
+        }
+        let head = if g.page.is_empty() {
+            g.status.clone()
+        } else {
+            format!("{} - {}", g.page, g.status)
+        };
+        f.text(7.0, 21.0, 416.0, 12.0, &head);
+        let only = g.only_files;
+        f.boxed(7.0, 35.0, 416.0, 168.0, |ui| {
+            let shown: Vec<usize> = (0..g.rows.len())
+                .filter(|i| !only || !extension(&crate::grab::name_of(&g.rows[*i].1)).is_empty())
+                .collect();
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, 21.0, shown.len(), |ui, range| {
+                for at in &shown[range] {
+                    let row = &mut g.rows[*at];
+                    ui.horizontal(|ui| {
+                        ui.set_height(21.0);
+                        ui.checkbox(&mut row.0, "");
+                        let name = crate::grab::name_of(&row.1);
+                        let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+                        icons::file(ui.painter(), r, &app.set.category_for(&row.1, &name));
+                        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
+                        let split = r.left() + r.width() * 0.34;
+                        line(ui.painter(), r.with_max_x(split - 6.0), &name, 12.5, pal().text, Align::Min);
+                        line(ui.painter(), r.with_min_x(split), &row.1, 12.0, pal().weak, Align::Min);
+                    });
+                }
+            });
+        });
+        f.check(7.0, 208.0, 200.0, 12.0, &mut g.only_files, t("Only files, not links"));
+        if f.button(7.0, 226.0, 66.0, 15.0, t("Check all")) {
+            g.rows.iter_mut().for_each(|r| r.0 = true);
+        }
+        if f.button(78.0, 226.0, 66.0, 15.0, t("Clear all")) {
+            g.rows.iter_mut().for_each(|r| r.0 = false);
+        }
+        let n = g.rows.iter().filter(|r| r.0).count();
+        f.colored(152.0, 226.0, 120.0, 15.0, &tf("{} files", &[&n]), pal().weak);
+        if f.main_button(n > 0, 300.0, 226.0, 60.0, 15.0, t("OK")) {
+            return Some(true);
+        }
+        f.button(364.0, 226.0, 59.0, 15.0, t("Cancel")).then_some(false)
+    });
+    if load {
+        g.start(app);
+    }
+    if done.flatten() == Some(true) {
+        app.add_many(g.rows.iter().filter(|r| r.0).map(|r| r.1.clone()).collect());
+    }
+    open && done.flatten().is_none()
+}
+
 fn links(app: &mut App, ctx: &egui::Context, id: u64, top: bool, rows: &mut [(bool, String)]) -> bool {
-    let (open, done) = dialog(ctx, id, top, t("Batch download"), 400.0, 232.0, |f| {
+    let (open, done) = dialog(ctx, id, top, t("Choose the files to download"), 400.0, 232.0, |f| {
         f.text(7.0, 3.0, 386.0, 12.0, t("Choose the files to add to the main download queue:"));
         f.boxed(7.0, 18.0, 386.0, 184.0, |ui| {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, 21.0, rows.len(), |ui, range| {

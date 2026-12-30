@@ -41,10 +41,11 @@ Trình duyệt không cho chương trình tự cài tiện ích, nên bạn thê
 - Hàng đợi và lịch tải theo giờ, theo ngày
 - Tải hàng loạt các tệp đánh số
 - Nhận tệp tải từ Chrome, Edge và Firefox
+- Lấy tệp từ một trang web: mở *Tác vụ > Lấy tệp từ một trang web…*, dán địa chỉ trang, chương trình liệt kê các tệp trên trang để bạn chọn
 - Giới hạn tốc độ, danh mục theo loại tệp
 - Tiếng Việt và tiếng Anh (*View > Language*), nền sáng và nền tối
 
-Chưa có: tiện ích cho Safari, tải cả trang web, bắt video, FTP, biểu tượng khay.
+Chưa có: tiện ích cho Safari, tải cả một trang web nhiều tầng (chỉ đọc được một trang mỗi lần), bắt video, FTP, biểu tượng khay.
 
 ## Báo lỗi
 
@@ -55,7 +56,8 @@ Mở mục **Issues**, bấm **New issue** và điền theo mẫu. Đừng dán 
 ## English
 
 A download manager for Windows, macOS and Linux: several connections per file,
-pause and resume, queues, a scheduler, batch downloads and a speed limit.
+pause and resume, queues, a scheduler, batch downloads, a page grabber that lists
+the files a web page links to, and a speed limit.
 
 Get a test version under **Releases**. The builds aren't signed, so Windows and
 macOS warn the first time; the macOS build hasn't been run on a real Mac yet.

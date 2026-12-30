@@ -179,11 +179,14 @@ pub const SY: f32 = 1.86;
 pub struct Form<'a> {
     pub ui: &'a mut Ui,
     pub origin: Pos2,
+    /// Shrinks the layout when the window is smaller than the dialog asked for.
+    pub k: f32,
 }
 
 impl Form<'_> {
     pub fn rect(&self, x: f32, y: f32, w: f32, h: f32) -> Rect {
-        Rect::from_min_size(self.origin + vec2(x * SX, y * SY), vec2(w * SX, h * SY))
+        let k = self.k;
+        Rect::from_min_size(self.origin + vec2(x * SX * k, y * SY * k), vec2(w * SX * k, h * SY * k))
     }
 
     fn cell<R>(&mut self, r: Rect, add: impl FnOnce(&mut Ui) -> R) -> R {
@@ -427,8 +430,12 @@ pub fn dialog<R>(
     add: impl FnOnce(&mut Form) -> R,
 ) -> (bool, Option<R>) {
     let mut open = true;
-    let size = vec2(w * SX, h * SY);
     let area = ctx.content_rect();
+    // A dialog keeps its proportions but shrinks to fit a small window.
+    let room_x = (area.width() - 24.0).max(200.0) / (w * SX);
+    let room_y = (area.height() - 90.0).max(160.0) / (h * SY);
+    let k = room_x.min(room_y).min(1.0);
+    let size = vec2(w * SX * k, h * SY * k);
     let shift = (id % 6) as f32 * 18.0;
     let pos = area.center() - (size + vec2(14.0, 46.0)) / 2.0 + vec2(shift, shift);
     let result = egui::Window::new(RichText::new(title).size(13.5))
@@ -439,7 +446,7 @@ pub fn dialog<R>(
         .default_pos(pos.max(area.min))
         .show(ctx, |ui| {
             let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-            let mut form = Form { ui, origin: rect.min };
+            let mut form = Form { ui, origin: rect.min, k };
             add(&mut form)
         });
     if top && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {

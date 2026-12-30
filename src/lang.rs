@@ -218,8 +218,16 @@ const VI: &[(&str, &str)] = &[
     ("Second file:", "Tệp thứ hai:"),
     ("Last file:", "Tệp cuối:"),
     ("Choose the files to add to the main download queue:", "Chọn các tệp để thêm vào hàng đợi chính:"),
+    ("Choose the files to download", "Chọn tệp để tải về"),
     ("Check all", "Chọn hết"),
     ("Clear all", "Bỏ chọn hết"),
+    ("Grab a page", "Lấy tệp từ một trang web"),
+    ("Grab a page...", "Lấy tệp từ một trang web..."),
+    ("Load", "Đọc trang"),
+    ("Reading the page...", "Đang đọc trang..."),
+    ("{} files found on the page", "Tìm thấy {} tệp trên trang"),
+    ("No files were found on this page", "Không tìm thấy tệp nào trên trang này"),
+    ("Only files, not links", "Chỉ hiện tệp, không hiện liên kết"),
 
     // Progress
     ("Download status", "Tình trạng tải"),

@@ -7,6 +7,7 @@ mod app;
 mod bridge;
 mod dialogs;
 mod engine;
+mod grab;
 mod icons;
 mod lang;
 mod model;
@@ -24,7 +25,7 @@ const USAGE: &str = "InternetGrabber
   internetgrabber                         open the window
   internetgrabber <link>                  open the window and add this link
   internetgrabber --screenshot <file.png> draw the window with sample entries, save a picture, exit
-        [--dialog add|info|progress|limiter|complete|properties|options|connection|saveto|scheduler|queue|batch|delete|browsers]
+        [--dialog add|info|progress|limiter|complete|properties|options|connection|saveto|scheduler|queue|batch|grab|delete|browsers]
         [--lang en|vi] [--dark]
   internetgrabber --setup-browsers        tell the browsers about the program, print the extension's folder
   internetgrabber --selftest <link>       download without a window and report
@@ -191,6 +192,15 @@ fn show_dialog(app: &mut app::App, name: &str) {
             size: 3,
         }),
         "delete" => app.open(Kind::Delete { ids: vec![1, 4], files: false, again: false }),
+        "links" => app.open(Kind::Links {
+            rows: vec![
+                (true, "https://files.example.org/films/mountain-film-1080p.mkv".into()),
+                (true, "https://files.example.org/films/mountain-film-720p.mkv".into()),
+                (false, "https://files.example.org/films/trailer.mp4".into()),
+                (true, "https://files.example.org/docs/annual-report.pdf".into()),
+            ],
+        }),
+        "grab" | "grabber" => app.open(dialogs::grabber_sample()),
         _ => {}
     }
 }

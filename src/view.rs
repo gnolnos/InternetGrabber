@@ -257,6 +257,11 @@ impl App {
                     let text = self.clipboard_text();
                     self.paste(&text);
                 }
+                if ui.button(t("Grab a page...")).clicked() {
+                    let clip = self.clipboard_text();
+                    let page = if clip.trim().starts_with("http") { clip.trim().to_string() } else { String::new() };
+                    self.open(Kind::Grabber(Box::new(dialogs::Grab::with_url(page))));
+                }
                 ui.separator();
                 if ui.button(t("Export to text file")).clicked() {
                     self.export_list();

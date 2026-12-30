@@ -170,8 +170,19 @@ Options is one dialog here with six of the original's pages; browsers have their
 own window (section 9), and its pages for dial-up, sounds and site logins have nothing to control here. Icons,
 colours and longer texts are this rebuild's own.
 
+On a window too small for a dialog the dialog keeps its proportions and shrinks
+to fit (`Form::k`); the original lays its dialogs out at a fixed size and lets
+them run off a small screen.
+
 ## 9. What differs
 
+- Added: a grabber for one page at a time (`src/grab.rs`, menu Tasks → Grab a
+  page…). It reads a web page, lists the files it links to and adds the ticked
+  ones to the queue. This is this rebuild's own design; the original's grabber
+  walks a whole site from a project window, and that, the video/FLV grabber and
+  the `ts`→`mp4` joining are still not reproduced — the evidence for them
+  (`native/fn-sub_595410.json`) only shows the original measuring FLV
+  durations, which is not enough to rebuild them.
 - Not reproduced: site grabber, video grabber, FTP, dial-up,
   sounds, saved site logins, tray icon and drop target, download quotas,
   registration.
@@ -201,9 +212,11 @@ colours and longer texts are this rebuild's own.
 
 `cargo test` runs the rules above, the engine against a small local server
 (several connections, stop and resume, a changed file, broken connections, a busy
-server, no ranges, no size, the speed limit, an existing file), and `uitest.rs`,
-which clicks through the program like a person: add, pause, resume, queue,
-scheduler, delete, restart.
+server, no ranges, no size, the speed limit, an existing file), the grabber
+against a local page (relative and absolute links, `og:` media, entities,
+duplicates, `mailto:` and `javascript:` dropped, a real read over HTTP), and
+`uitest.rs`, which clicks through the program like a person: add, pause, resume,
+queue, scheduler, delete, restart.
 
 `--selftest <link>` downloads without a window. `--screenshot <file.png>` draws
 the window with sample entries; `--dialog <name>` opens a dialog in it.

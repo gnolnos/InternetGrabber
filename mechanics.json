@@ -267,6 +267,18 @@
       "group": "interface",
       "value": "larger than the original's",
       "estimated": true
+    },
+    {
+      "name": "page grabber",
+      "group": "interface",
+      "value": "one page at a time, this rebuild's own design",
+      "estimated": true
+    },
+    {
+      "name": "dialog on a small window",
+      "group": "interface",
+      "value": "shrinks to fit, proportions kept",
+      "estimated": true
     }
   ]
 }
