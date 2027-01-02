@@ -36,6 +36,12 @@ Mỗi bản dưới đây được mở thật trên máy đó và tự chụp l
 
 Chưa thử: tải một tệp lớn thật trên mạng chậm, và tải tiếp sau khi tắt máy giữa lúc tải.
 
+Ảnh cửa sổ do chính chương trình chụp trên Mac chip M và trên Linux:
+
+![Bản chạy trên Mac chip M](shots/mac-arm64.png)
+
+![Bản chạy trên Linux](shots/linux.png)
+
 ## Kết nối với trình duyệt
 
 Khi có tiện ích, tệp bạn tải trong trình duyệt tự chuyển sang InternetGrabber. Bấm chuột phải vào trang để tải một liên kết, các liên kết đang bôi đen hoặc tất cả.
