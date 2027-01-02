@@ -79,6 +79,23 @@ jobs:
         with:
           path: out
           merge-multiple: true
-      - run: gh release create "$GITHUB_REF_NAME" out/* --repo "$GITHUB_REPOSITORY" --prerelease --title "InternetGrabber $GITHUB_REF_NAME" --notes "Bản dùng thử. Cách mở lần đầu nằm trong README."
+      - run: |
+          cat > notes.md <<'EOF'
+          Bản dùng thử cho bạn bè. Chọn tệp hợp với máy của bạn:
+
+          - Windows 10/11 64-bit: InternetGrabber-windows-x64.zip
+          - macOS chip Apple (M1 trở lên): InternetGrabber-macos-arm64.zip
+          - macOS chip Intel: InternetGrabber-macos-x64.zip
+          - Linux 64-bit: InternetGrabber-linux-x64.tar.gz
+
+          Bản chưa ký số: Windows bấm More info rồi Run anyway; macOS mở một lần rồi
+          vào System Settings > Privacy & Security bấm Open Anyway; Linux giải nén
+          và chạy ./internetgrabber.
+
+          Bốn bản này đã được mở thật trên Windows 11, Mac M1, Mac Intel và Nobara 44.
+          Gặp lỗi thì mở mục Issues và ghi lại giúp.
+          EOF
+          gh release create "$GITHUB_REF_NAME" out/* --repo "$GITHUB_REPOSITORY" --prerelease \
+            --title "InternetGrabber $GITHUB_REF_NAME" --notes-file notes.md
         env:
           GH_TOKEN: ${{ github.token }}

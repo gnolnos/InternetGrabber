@@ -164,11 +164,22 @@ fn main() {
     let items: Vec<Item> = if preview { app::sample_items() } else { model::load_items() };
     let dialog = value("--dialog");
 
+    // A capture of a small window needs the size on the command line, since a
+    // screenshot run never gets a person to drag the corner.
+    let mut size = [1180.0, 680.0];
+    if let Some(s) = value("--size") {
+        if let Some((w, h)) = s.split_once('x') {
+            if let (Ok(w), Ok(h)) = (w.trim().parse::<f32>(), h.trim().parse::<f32>()) {
+                size = [w, h];
+            }
+        }
+    }
+
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("InternetGrabber")
         .with_app_id("internetgrabber")
         .with_icon(widgets::app_icon(128))
-        .with_inner_size([1180.0, 680.0])
+        .with_inner_size(size)
         .with_min_inner_size([680.0, 420.0]);
     if preview {
         // A check must never get in the way of what the person is doing.

@@ -21,7 +21,20 @@ Vào mục **Releases** ở bên phải trang này và tải tệp hợp với m
 - **macOS**: kéo chương trình vào *Applications*, mở một lần, rồi vào *System Settings > Privacy & Security* và bấm *Open Anyway*.
 - **Linux**: giải nén rồi chạy `./internetgrabber`.
 
-Bản macOS chưa được chạy thử trên máy Mac thật. Nếu bạn dùng Mac, hãy báo giúp dù nó chạy được hay không.
+Bản macOS chưa được ký số, nên máy sẽ cảnh báo ở lần mở đầu tiên.
+
+## Đã chạy thử trên máy nào
+
+Mỗi bản dưới đây được mở thật trên máy đó và tự chụp lại cửa sổ; cửa sổ vẽ đủ menu, danh sách và thanh dưới.
+
+| Máy | Hệ điều hành | Kết quả |
+| --- | --- | --- |
+| PC | Windows 11 | mở được, vẽ đủ |
+| MacBook Air M1 | macOS 15.7.3 | mở được, vẽ đủ |
+| MacBook Air Intel (i5-5350U) | macOS 14.8.7 | mở được, vẽ đủ |
+| PC Nobara | Nobara 44, KDE | mở được, vẽ đủ |
+
+Chưa thử: tải một tệp lớn thật trên mạng chậm, và tải tiếp sau khi tắt máy giữa lúc tải.
 
 ## Kết nối với trình duyệt
 
@@ -62,7 +75,11 @@ pause and resume, queues, a scheduler, batch downloads, a page grabber that list
 the files a web page links to, and a speed limit.
 
 Get a test version under **Releases**. The builds aren't signed, so Windows and
-macOS warn the first time; the macOS build hasn't been run on a real Mac yet.
+macOS warn the first time: on macOS, open it once, then allow it in *System
+Settings > Privacy & Security*. Each build was opened on a real machine —
+Windows 11, macOS 15 on Apple M1, macOS 14 on an Intel Mac, and Nobara 44 on
+Linux — and drew its whole window. What nobody has tried yet: a large file on a
+slow connection, and resuming after the computer was switched off mid-download.
 Please report problems under **Issues**.
 
 Browsers don't let a program install an extension by itself, so add it once: start

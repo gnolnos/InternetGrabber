@@ -652,7 +652,11 @@ impl App {
         // out, so no cell is cut in half.
         // Room for the sideways scrollbar's own bar, so the last column is
         // never hiding under it.
-        let cols = fit_columns(cols, (full.width() - 14.0).max(120.0));
+        let cols = fit_columns_with_status(
+            cols,
+            (full.width() - 14.0).max(120.0),
+            status_floor(ui),
+        );
         let width: f32 = cols.iter().map(|c| c.1).sum::<f32>() + 8.0;
         let head = Rect::from_min_size(full.min, vec2(full.width(), HEAD));
         let body = Rect::from_min_max(pos2(full.left(), head.bottom()), full.max);
@@ -948,7 +952,40 @@ fn tool(ui: &mut Ui, icon: Icon, name: &str, on: bool, large: bool) -> bool {
 /// readable on a small screen. Nothing is saved, so a wider window shows them
 /// all again.
 pub fn fit_columns(cols: Vec<(Col, f32)>, avail: f32) -> Vec<(Col, f32)> {
+    fit_columns_with_status(cols, avail, 74.0)
+}
+
+/// The narrowest the status column may get: wide enough for the longest word
+/// this program writes there in the current language, measured with the same
+/// font the cells use. "Complete" fits in 74 points, "Đang tạm dừng" does not,
+/// and a cut-off status reads as a bug.
+pub fn status_floor(ui: &Ui) -> f32 {
+    let mut widest = 0.0_f32;
+    for word in [
+        t("Complete").to_string(),
+        t("Error").to_string(),
+        t("Paused").to_string(),
+        "100.00%".to_string(),
+    ] {
+        let w = ui
+            .painter()
+            .layout_no_wrap(word, egui::FontId::proportional(12.5), pal().text)
+            .size()
+            .x;
+        widest = widest.max(w);
+    }
+    (widest + 14.0).max(74.0)
+}
+
+pub fn fit_columns_with_status(cols: Vec<(Col, f32)>, avail: f32, status: f32) -> Vec<(Col, f32)> {
     let mut cols = cols;
+    // The status column may need more room than its saved width: grow it first,
+    // otherwise the word that says whether a file is paused is cut short.
+    if let Some(s) = cols.iter_mut().find(|c| c.0 == Col::Status) {
+        if s.1 < status {
+            s.1 = status;
+        }
+    }
     let total = |c: &[(Col, f32)]| c.iter().map(|p| p.1).sum::<f32>() + 10.0;
     // Dropped in this order; the name, size, status and rate always stay.
     const EXTRA: [Col; 7] = [
@@ -968,11 +1005,12 @@ pub fn fit_columns(cols: Vec<(Col, f32)>, avail: f32) -> Vec<(Col, f32)> {
             cols.retain(|c| c.0 != col);
         }
     }
-    // Narrow enough for "842.00 MB", "Complete" and "11.25 MB/sec" to stay whole.
+    // Narrow enough for "842.00 MB", the longest status and "11.25 MB/sec" to
+    // stay whole.
     let floor = |col: Col| match col {
         Col::Name => 92.0,
         Col::Size => 78.0,
-        Col::Status => 74.0,
+        Col::Status => status,
         Col::Rate => 100.0,
         _ => 52.0,
     };
@@ -1037,5 +1075,18 @@ mod tests {
         // its four columns at the floor and lets the last one overflow.
         let sum: f32 = got.iter().map(|c| c.1).sum();
         assert!((340.0..=350.0).contains(&sum), "{sum}");
+    }
+
+    #[test]
+    fn a_long_status_word_keeps_its_whole_column() {
+        // "Đang tạm dừng" measures wider than the English "Paused", so the
+        // caller passes its own floor; a narrow window may not take it back
+        // under that number.
+        let got = fit_columns_with_status(set(), 420.0, 96.0);
+        let status = got.iter().find(|c| c.0 == Col::Status).unwrap().1;
+        assert_eq!(status, 96.0, "{got:?}");
+        let tight = fit_columns_with_status(set(), 300.0, 96.0);
+        let status = tight.iter().find(|c| c.0 == Col::Status).unwrap().1;
+        assert!(status >= 96.0, "{tight:?}");
     }
 }
