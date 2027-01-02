@@ -64,6 +64,26 @@ const VI: &[(&str, &str)] = &[
     ("Connected, last used {}", "Đã kết nối, dùng lần cuối {}"),
     ("Not connected yet", "Chưa kết nối"),
 
+    // Video
+    ("Catch video and FLV...", "Bắt video/FLV..."),
+    ("Catch video and FLV", "Bắt video/FLV"),
+    ("Start catching", "Bắt đầu bắt"),
+    ("Stop catching", "Dừng bắt"),
+    ("Not listening", "Chưa bật"),
+    (
+        "Set this address as the browser's proxy to keep the video it plays",
+        "Đặt địa chỉ này làm proxy của trình duyệt để giữ lại video đang phát.",
+    ),
+    ("Nothing caught yet", "Chưa bắt được video nào"),
+    ("Catching...", "Đang bắt…"),
+    ("Whole", "Đủ"),
+    ("Incomplete", "Thiếu"),
+    ("Add to the list", "Thêm vào danh sách"),
+    ("{} videos caught, {} https pages passed through", "Đã bắt {} video, {} trang https chỉ đi qua"),
+    ("Listening on 127.0.0.1:{}", "Đang nghe 127.0.0.1:{}"),
+    ("Catching is off", "Đã tắt bắt video"),
+    ("The proxy address was copied", "Đã sao chép địa chỉ proxy"),
+
     // Menus and toolbar
     ("Tasks", "Tác vụ"),
     ("File", "Tệp"),

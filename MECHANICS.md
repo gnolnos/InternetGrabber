@@ -179,11 +179,15 @@ them run off a small screen.
 - Added: a grabber for one page at a time (`src/grab.rs`, menu Tasks → Grab a
   page…). It reads a web page, lists the files it links to and adds the ticked
   ones to the queue. This is this rebuild's own design; the original's grabber
-  walks a whole site from a project window, and that, the video/FLV grabber and
-  the `ts`→`mp4` joining are still not reproduced — the evidence for them
-  (`native/fn-sub_595410.json`) only shows the original measuring FLV
-  durations, which is not enough to rebuild them.
-- Not reproduced: site grabber, video grabber, FTP, dial-up,
+  walks a whole site from a project window, and that and the `ts`→`mp4` joining
+  are still not reproduced.
+- Added (section 12): catching video and FLV as a browser plays it, and reading
+  an FLV to say what it holds and whether it is whole. The reading follows the
+  original's own checks; the catching is this rebuild's own design — a small
+  proxy on the machine instead of the original's browser hook. Plain addresses
+  (http) only: https arrives as a blind tunnel and is passed through untouched.
+- Not reproduced: site grabber, RTMP streams (the original also knows
+  `rtmp://`, `rtmpt://`, `mms://`), `ts`→`mp4` joining, FTP, dial-up,
   sounds, saved site logins, tray icon and drop target, download quotas,
   registration.
 - Browser integration is this rebuild's own design, not the original's: one
@@ -214,10 +218,145 @@ them run off a small screen.
 (several connections, stop and resume, a changed file, broken connections, a busy
 server, no ranges, no size, the speed limit, an existing file), the grabber
 against a local page (relative and absolute links, `og:` media, entities,
-duplicates, `mailto:` and `javascript:` dropped, a real read over HTTP), and
-`uitest.rs`, which clicks through the program like a person: add, pause, resume,
-queue, scheduler, delete, restart.
+duplicates, `mailto:` and `javascript:` dropped, a real read over HTTP), the FLV
+reader against made-up files and one made by ffmpeg, the catching proxy against
+a local server that serves video (the copy is byte for byte the same, and a file
+that is cut short is reported as such), and `uitest.rs`, which clicks through the
+program like a person: add, pause, resume, queue, scheduler, delete, restart,
+catching on and off.
 
 `--selftest <link>` downloads without a window. `--screenshot <file.png>` draws
 the window with sample entries; `--dialog <name>` opens a dialog in it.
 Setting `INTERNETGRABBER_HOME` keeps the settings and the list in another folder.
+`--flv <file>` says what an FLV holds and whether it is whole. `--catch-test
+<seconds>` runs the catching proxy on its own, so it can be tried without a
+browser: it prints the address, waits, and lists what it kept.
+
+## 12. Catching video and FLV
+
+The original sees video because its browser add-on tells it what the page is
+playing, and its own right-click entries read "Download FLV video with IDM",
+"Download last requested FLV video" and "Choose from 10 last requested FLV
+videos". It keeps the ten most recent ones for those entries. This rebuild does
+not put anything in the browser: it offers a small proxy on the machine
+(127.0.0.1, **8090** — **estimated**), and whatever comes back with a video
+name is copied to `<download folder>/FLV` and listed in the window.
+
+What counts as a video, from the original's data: the names `video/flv` and
+`video/x-flv`, and the ending `.flv` (its list of media endings at 0x77bb40
+holds `FLV` as well). Only plain http is looked into: a browser's https
+requests arrive as `CONNECT` tunnels, which are passed through untouched and
+counted, not copied (**estimated** as a limit, not a choice of the original,
+which sees https through its add-on).
+
+Reading the file follows the original's checks, in `0x59e6f0` and the two
+functions it calls:
+
+| what | value | where |
+| --- | --- | --- |
+| first three bytes | `FLV` | `0x59e570`, compared with the text at 0x779aa4 |
+| first tag starts at | 13 bytes | `0x59e570` (`mov esi,0xd`): 9-byte header plus 4 |
+| tag header | 11 bytes | `0x59e570` (`push 0xb`) |
+| the tag that carries the metadata | 18 | `0x59e570` (`cmp [esp+0x24],0x12`) |
+| metadata looked for only in the first | 5 242 880 bytes | `0x59e570` (`cmp esi,0x500000`) |
+| a metadata block bigger than this is skipped | 512 000 bytes | `0x59e360` (`cmp edi,0x7d000`) |
+| names read out of it | `onMetaData`, `duration`, `isLive` | `0x59e360`, texts 0x7acd0c, 0x785868, 0x7acd04 |
+| seconds to milliseconds | × 1000 | `0x59e6f0` (`fmul qword 0x781df8` = 1000.0) |
+| zero length | counts as whole | `0x59e6f0` (`fcom` with 0x77bca8 = 0.0) |
+| otherwise the last timestamp must reach | the length minus its hundredth | `0x59e6f0` (divide by 100 through 0x51eb851f and `shr 4`) |
+
+The last timestamp is read from the end of the file (`0x59c880`), not guessed
+from the size. The size on disk must first equal the expected end, or the file
+is not whole whatever its timestamps say (`0x59e6f0`, before it reads
+anything). That is exactly the message `Duration==lastTimeStamp, seems the flv
+file is comlete.`, which fires when the two agree to within one percent.
+
+What one video shows in the window: the name, the picture and sound format
+with the size of the picture, the length, the size on disk, and whether it is
+whole, missing a part, or still arriving. Picking one explains it in a line
+below the list, including how much is missing, and offers to fetch it again
+properly through the queue — the original's "download this video" in reverse.
+
+The window lists the newest **40** catches (**estimated**; the original stops
+at ten because its list sits in a browser menu) and keeps the files.
+
+Not reproduced here: `rtmp://`, `rtmpt://` and `mms://`, which the original
+knows by name, and any look inside https.
+
+## Talking to a browser
+
+The original reaches browsers through its own add-on plus a program that both
+sides trust. The same is built here, without the original's binary: an
+extension (MV3, one code base for Chromium and Firefox) and the program itself
+acting as the native messaging host.
+
+The wire is the browser's own: a 4-byte little-endian length, then that many
+bytes of JSON, both ways. The program is started by the browser, reads messages
+until the browser closes the pipe, and exits. Nothing is left behind: no daemon,
+no port, no socket.
+
+| what | value | where |
+| --- | --- | --- |
+| host name both sides use | `org.internetgrabber.app` | `src/bridge.rs` `HOST` |
+| largest message accepted | 16 MiB | `src/bridge.rs` `LONGEST` |
+| the extension's Chromium id | `fihmmpnjnjdpbifindpljjkgdlmlbeef` | `src/bridge.rs` `CHROMIUM_ORIGIN`, and the manifest's `key` hashes to it |
+| the extension's Firefox id | `internetgrabber@extension.local` | `src/bridge.rs` `FIREFOX_ID`, manifest `browser_specific_settings` |
+| who may talk to it (Chromium) | only that origin, by the argument the browser passes first | `src/bridge.rs` `started_by` |
+| who may talk to it (Firefox) | only that id, by the browser's second argument | same |
+| messages the program answers | `hello`, `add` | `src/bridge.rs` `answer`; anything else is refused |
+| what it answers | `ok`, `types` (the endings it handles by itself), `version` | `src/bridge.rs` `serve` |
+
+Links from the browser are written to `incoming` in the settings folder, one
+file per message, readable only by this user, and taken (and deleted) by the
+open window on its next frame. If no window is open, the host starts one and
+hands the file to it — the browser's own process group is left behind with
+`DETACHED_PROCESS`-style breakaway so the browser closing cannot take the
+window down with it.
+
+The extension side: a download the browser is about to make is held at
+`downloads.onDeterminingFilename` (Chromium) or paused at `downloads.onCreated`
+(Firefox, which has no such hook), and only taken when its ending is in the
+program's own list — the same `text/html|htm|…`-style patterns IDM keeps in its
+"automatically start downloading" list. The extension asks the program once for
+that list and keeps it, so the decision is the program's, not the extension's.
+
+| what | value | where |
+| --- | --- | --- |
+| links taken from one page at once | 5000 | `extension/background.js`, `slice(0, 5000)` |
+| addresses a form asked for, remembered | 200 | `extension/background.js`, `posted.size > 200` |
+| oldest Chromium that loads it | 121.0 | `extension/manifest.json` `minimum_chrome_version` |
+| oldest Firefox that loads it | 128.0 | `extension/manifest.json` `strict_min_version` |
+| release number shared by program and extension | 0.3.0 | `Cargo.toml`, `extension/manifest.json`, checked by `src/bridge.rs` test |
+
+Verified, not assumed: the extension loads in a real Chromium (Edge 159 on this
+machine), its worker starts, `sendNativeMessage` reaches the program and comes
+back with `ok` and the type list, a `.zip` download is stopped in the browser
+and arrives in the program with its name and the page it came from, and a
+`.txt` the program does not want is downloaded by the browser as usual. The
+checks live in `selftest/` and run with `node selftest/extension-sim.js` (the
+extension's decisions against a stand-in browser), `node selftest/edge-load.js`
+(a real browser) and `python selftest/bridge.py` (the program's side of the
+wire).
+
+Not reproduced: the original's `.crx`/`.xpi` packaging and its own signing, so
+the extension is loaded unpacked by hand — browsers forbid a program from
+installing one. Firefox also forgets an unsigned temporary add-on when it
+closes. There is no Safari extension.
+
+Still unverified, and how far the estimate goes:
+
+- Chrome, Brave, Vivaldi and Firefox were not installed on the machine the
+  checks ran on, so only Edge was seen loading the extension. Their install
+  steps are the same screen, and the registry entries for all of them are
+  written and were read back, but no run has confirmed them.
+- macOS and Linux registration paths (`~/Library/Application Support/...`,
+  `~/.config/...`, `~/.mozilla/native-messaging-hosts`) come from the browsers'
+  documented layouts; no Mac or Linux machine was available to try them.
+- Firefox's branch (`downloads.onCreated` plus a pause) was only exercised
+  against the stand-in browser, never a real Firefox.
+- In a headless browser, a download started by the page after another download
+  was cancelled is refused by the browser itself ("multiple automatic
+  downloads"), and telling the headless browser where to save takes downloads
+  past the extension's hook. The real-browser check works around both, so it
+  says nothing about those two headless-only behaviours.
+

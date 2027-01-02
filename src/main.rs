@@ -5,8 +5,10 @@
 
 mod app;
 mod bridge;
+mod capture;
 mod dialogs;
 mod engine;
+mod flv;
 mod grab;
 mod icons;
 mod lang;
@@ -25,7 +27,7 @@ const USAGE: &str = "InternetGrabber
   internetgrabber                         open the window
   internetgrabber <link>                  open the window and add this link
   internetgrabber --screenshot <file.png> draw the window with sample entries, save a picture, exit
-        [--dialog add|info|progress|limiter|complete|properties|options|connection|saveto|scheduler|queue|batch|grab|delete|browsers]
+        [--dialog add|info|progress|limiter|complete|properties|options|connection|saveto|scheduler|queue|batch|grab|flv|delete|browsers]
         [--lang en|vi] [--dark]
   internetgrabber --setup-browsers        tell the browsers about the program, print the extension's folder
   internetgrabber --selftest <link>       download without a window and report
@@ -63,6 +65,72 @@ fn main() {
         match bridge::setup() {
             Ok(()) => println!("{}", bridge::extension_dir().display()),
             Err(e) => eprintln!("{e}"),
+        }
+        return;
+    }
+    if let Some(secs) = value("--catch-test") {
+        // Runs the proxy on its own for a few seconds and says what it kept,
+        // so the catching can be tried without a browser.
+        let wait: u64 = secs.parse().unwrap_or(5);
+        let folder = std::env::temp_dir().join("internetgrabber-catch-test");
+        let sniffer = match capture::Sniffer::start(capture::PORT, folder.clone()) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        };
+        println!("listen {}", sniffer.port);
+        std::thread::sleep(std::time::Duration::from_secs(wait));
+        let entries = sniffer.entries();
+        let (caught, sealed) = sniffer.counts();
+        println!("{caught} caught, {sealed} https passed through");
+        for e in entries {
+            println!("{} {} bytes {}", e.name, e.bytes, e.url);
+            match e.report {
+                Some(r) => println!(
+                    "  {} {} {} -> {}",
+                    r.container(),
+                    r.summary(),
+                    if r.complete { "whole" } else { "incomplete" },
+                    e.path.display()
+                ),
+                None => println!("  not readable: {}", e.note),
+            }
+        }
+        return;
+    }
+    if let Some(file) = value("--flv") {
+        // Says what a video file is, without opening the window.
+        match flv::inspect(&PathBuf::from(&file)) {
+            Ok(r) => {
+                println!("{}", file);
+                println!("  {}", r.container());
+                if !r.picture().is_empty() {
+                    println!("  picture: {} at {:.0} fps", r.picture(), r.framerate.max(0.0));
+                }
+                if !r.video_codec.is_empty() {
+                    println!("  video: {}", r.video_codec);
+                }
+                if !r.audio_codec.is_empty() {
+                    println!("  sound: {}", r.audio_codec);
+                }
+                match r.duration_ms {
+                    Some(ms) => println!("  length: {} ({:.1} s, as the file says)", flv::clock(ms), ms as f64 / 1000.0),
+                    None => println!("  length: not written in the file"),
+                }
+                println!("  last picture at: {}", flv::clock(r.last_ms));
+                println!("  {} tags, {} key frames, {} bytes", r.tags, r.keyframes, r.file);
+                if r.complete {
+                    println!("  whole");
+                } else {
+                    println!("  incomplete: {}", r.why);
+                }
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
         }
         return;
     }
@@ -201,6 +269,7 @@ fn show_dialog(app: &mut app::App, name: &str) {
             ],
         }),
         "grab" | "grabber" => app.open(dialogs::grabber_sample()),
+        "flv" | "video" => app.open(dialogs::video_sample()),
         _ => {}
     }
 }

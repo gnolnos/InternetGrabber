@@ -75,6 +75,8 @@ pub struct App {
     clipboard: Option<arboard::Clipboard>,
     clip_seen: String,
     pub shut_down_after_exit: bool,
+    /// The small proxy that keeps video a browser plays, while it runs.
+    pub catch: Option<crate::capture::Sniffer>,
 }
 
 impl App {
@@ -105,6 +107,7 @@ impl App {
             clipboard: None,
             clip_seen: String::new(),
             shut_down_after_exit: false,
+            catch: None,
         };
         if !preview {
             app.clip_seen = app.clipboard_text();
@@ -126,6 +129,50 @@ impl App {
         self.next_dialog += 1;
         self.dialogs.push(Dialog { id, kind });
     }
+    /// Starts the little proxy that keeps the video a browser plays.
+    /// The port the original's list of catches keeps coming back on is ours
+    /// to choose; 8090 unless it is taken, then any free one.
+    pub fn catch_start(&mut self) -> Result<u16, String> {
+        if let Some(s) = &self.catch {
+            if s.running() {
+                return Ok(s.port);
+            }
+        }
+        let folder = self.set.download_dir.join("FLV");
+        let started = crate::capture::Sniffer::start(crate::capture::PORT, folder.clone())
+            .or_else(|_| crate::capture::Sniffer::start(0, folder));
+        match started {
+            Ok(s) => {
+                let port = s.port;
+                self.catch = Some(s);
+                Ok(port)
+            }
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    pub fn catch_stop(&mut self) {
+        if let Some(s) = &self.catch {
+            s.halt();
+        }
+        self.catch = None;
+    }
+
+    /// Puts text on the clipboard, for the proxy address.
+    pub fn copy_text(&mut self, text: &str) {
+        if self.clipboard.is_none() {
+            self.clipboard = arboard::Clipboard::new().ok();
+        }
+        if let Some(c) = self.clipboard.as_mut() {
+            let _ = c.set_text(text.to_string());
+        }
+    }
+
+    /// Opens the window that catches video.
+    pub fn open_video(&mut self) {
+        self.open(Kind::Video(Box::new(crate::dialogs::Video::default())));
+    }
+
     pub fn message(&mut self, title: &str, text: impl Into<String>) {
         self.open(Kind::Message { title: title.into(), text: text.into() });
     }

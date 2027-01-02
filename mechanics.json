@@ -279,6 +279,181 @@
       "group": "interface",
       "value": "shrinks to fit, proportions kept",
       "estimated": true
+    },
+    {
+      "name": "flv signature",
+      "group": "video",
+      "value": "FLV",
+      "source": "function 0x59e570, three bytes compared with the text at 0x779aa4"
+    },
+    {
+      "name": "flv first tag offset",
+      "group": "video",
+      "value": 13,
+      "unit": "bytes",
+      "source": "function 0x59e570 (mov esi,0xd): 9-byte header plus its 4-byte size"
+    },
+    {
+      "name": "flv tag header",
+      "group": "video",
+      "value": 11,
+      "unit": "bytes",
+      "source": "function 0x59e570 (push 0xb)"
+    },
+    {
+      "name": "flv script tag type",
+      "group": "video",
+      "value": 18,
+      "source": "function 0x59e570 (cmp byte ptr [esp+0x24],0x12)"
+    },
+    {
+      "name": "flv metadata scan limit",
+      "group": "video",
+      "value": 5242880,
+      "unit": "bytes",
+      "source": "function 0x59e570 (cmp esi,0x500000)"
+    },
+    {
+      "name": "flv metadata block limit",
+      "group": "video",
+      "value": 512000,
+      "unit": "bytes",
+      "source": "function 0x59e360 (cmp edi,0x7d000)"
+    },
+    {
+      "name": "flv metadata keys",
+      "group": "video",
+      "value": "onMetaData, duration, isLive",
+      "source": "functions 0x59e360 and 0x5b7a60, texts at 0x7acd0c, 0x785868, 0x7acd04"
+    },
+    {
+      "name": "flv seconds to milliseconds",
+      "group": "video",
+      "value": 1000.0,
+      "unit": "x",
+      "source": "function 0x59e6f0 (fmul qword 0x781df8)"
+    },
+    {
+      "name": "flv length slack",
+      "group": "video",
+      "value": 0.99,
+      "unit": "of the claimed length",
+      "source": "function 0x59e6f0: the last timestamp must reach the length minus its hundredth (0x51eb851f, shr 4)"
+    },
+    {
+      "name": "flv zero length counts as whole",
+      "group": "video",
+      "value": true,
+      "source": "function 0x59e6f0 (fcom with 0x77bca8 = 0.0)"
+    },
+    {
+      "name": "flv file size must match",
+      "group": "video",
+      "value": true,
+      "source": "function 0x59e6f0 compares the size on disk with the expected end before reading"
+    },
+    {
+      "name": "flv last timestamp from the end",
+      "group": "video",
+      "value": true,
+      "source": "function 0x59e6f0 calls 0x59c880 for the last timestamp"
+    },
+    {
+      "name": "flv names known",
+      "group": "video",
+      "value": "video/flv, video/x-flv, .flv",
+      "source": "texts in the program's data, e.g. 0x77bb40 media list and the x-flv names"
+    },
+    {
+      "name": "flv recent videos offered",
+      "group": "video",
+      "value": 10,
+      "unit": "videos",
+      "source": "texts 'Choose from 10 last requested FLV videos' and the browser flags ffdownl10FLV_v, iedownl10FLV_v"
+    },
+    {
+      "name": "catch window keeps",
+      "group": "video",
+      "value": 40,
+      "unit": "videos",
+      "estimated": true
+    },
+    {
+      "name": "catch proxy port",
+      "group": "video",
+      "value": 8090,
+      "estimated": true
+    },
+    {
+      "name": "https traffic looked into",
+      "group": "video",
+      "value": false,
+      "estimated": true
+    },
+    {
+      "name": "native messaging host name",
+      "group": "browser",
+      "value": "org.internetgrabber.app",
+      "source": "src/bridge.rs const HOST"
+    },
+    {
+      "name": "extension id, Chromium",
+      "group": "browser",
+      "value": "fihmmpnjnjdpbifindpljjkgdlmlbeef",
+      "source": "src/bridge.rs CHROMIUM_ORIGIN; sha256 of the manifest key"
+    },
+    {
+      "name": "extension id, Firefox",
+      "group": "browser",
+      "value": "internetgrabber@extension.local",
+      "source": "src/bridge.rs FIREFOX_ID and extension/manifest.json"
+    },
+    {
+      "name": "largest message from a browser",
+      "group": "browser",
+      "value": 16777216,
+      "unit": "bytes",
+      "source": "src/bridge.rs const LONGEST = 16 * 1024 * 1024"
+    },
+    {
+      "name": "message framing",
+      "group": "browser",
+      "value": "4-byte little-endian length, then JSON",
+      "source": "src/bridge.rs read_message / write_message"
+    },
+    {
+      "name": "links taken from one page",
+      "group": "browser",
+      "value": 5000,
+      "unit": "links",
+      "source": "extension/background.js slice(0, 5000)"
+    },
+    {
+      "name": "form addresses remembered",
+      "group": "browser",
+      "value": 200,
+      "unit": "addresses",
+      "source": "extension/background.js posted.size > 200"
+    },
+    {
+      "name": "oldest Chromium that loads the extension",
+      "group": "browser",
+      "value": 121,
+      "unit": "version",
+      "source": "extension/manifest.json minimum_chrome_version"
+    },
+    {
+      "name": "oldest Firefox that loads the extension",
+      "group": "browser",
+      "value": 128,
+      "unit": "version",
+      "source": "extension/manifest.json strict_min_version"
+    },
+    {
+      "name": "release shared by program and extension",
+      "group": "browser",
+      "value": "0.3.0",
+      "source": "Cargo.toml, extension/manifest.json (src/bridge.rs test)"
     }
   ]
 }

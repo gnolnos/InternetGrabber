@@ -29,9 +29,11 @@ Khi có tiện ích, tệp bạn tải trong trình duyệt tự chuyển sang I
 
 Trình duyệt không cho chương trình tự cài tiện ích, nên bạn thêm một lần bằng tay. Mở InternetGrabber trước, rồi vào *Tải xuống > Kết nối trình duyệt* để lấy thư mục tiện ích.
 
-- **Chrome, Edge, Brave**: mở `chrome://extensions` (Edge: `edge://extensions`), bật *Chế độ dành cho nhà phát triển*, bấm *Tải tiện ích đã giải nén* và chọn thư mục đó.
+- **Chrome, Edge, Brave**: mở `chrome://extensions` (Edge: `edge://extensions`), bật *Chế độ dành cho nhà phát triển*, bấm *Tải tiện ích đã giải nén* và chọn thư mục đó. Vivaldi và các trình duyệt cùng gốc Chromium làm y như vậy.
 - **Firefox 128 trở lên**: mở `about:debugging`, chọn *Firefox này*, bấm *Tải tiện ích tạm thời* và chọn `manifest.json` trong thư mục đó. Firefox quên tiện ích khi đóng, vì tiện ích chưa được Mozilla ký.
 - **Safari**: chưa có tiện ích. Dùng một trình duyệt ở trên, hoặc bật tuỳ chọn *Tự tải địa chỉ vừa được sao chép vào bảng nhớ tạm* rồi sao chép liên kết.
+
+Tiện ích đã được chạy thử trên Microsoft Edge (Windows): tải một tệp `.zip` trong trình duyệt thì tệp đó chuyển sang InternetGrabber, còn tệp `.txt` trình duyệt tự tải như thường. Chrome, Brave và Firefox chưa có trên máy thử nên chưa chạy thử, dù cách cài giống hệt.
 
 ![Kết nối trình duyệt](shots/browsers.png)
 

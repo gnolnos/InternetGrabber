@@ -36,6 +36,7 @@ pub enum Kind {
     Batch { url: String, letters: bool, from: String, to: String, size: u32 },
     Links { rows: Vec<(bool, String)> },
     Grabber(Box<Grab>),
+    Video(Box<Video>),
     Speed { kb: u32, at_startup: bool },
     Delete { ids: Vec<u64>, files: bool, again: bool },
     DeleteDone,
@@ -301,6 +302,91 @@ pub fn grabber_sample() -> Kind {
     Kind::Grabber(Box::new(grab))
 }
 
+/// The window that catches video as a browser plays it.
+pub struct Video {
+    pub note: String,
+    pub picked: Option<usize>,
+    /// Rows drawn instead of the live list, for pictures of the window.
+    pub sample: Option<Vec<crate::capture::Entry>>,
+}
+
+impl Default for Video {
+    fn default() -> Self {
+        Self { note: String::new(), picked: None, sample: None }
+    }
+}
+
+/// Three catches already in the list, for pictures.
+pub fn video_sample() -> Kind {
+    use crate::capture::{Entry, State};
+    let whole = crate::flv::Report {
+        version: 1,
+        bytes: 14_268_416,
+        file: 14_268_416,
+        tags: 5_212,
+        audio_tags: 2_604,
+        video_tags: 2_604,
+        script_tags: 1,
+        keyframes: 88,
+        last_ms: 151_000,
+        duration_ms: Some(151_000),
+        width: 640,
+        height: 360,
+        framerate: 25.0,
+        video_codec: "H.264".into(),
+        audio_codec: "AAC".into(),
+        complete: true,
+        ..Default::default()
+    };
+    let mut short = whole.clone();
+    short.duration_ms = Some(47_200);
+    short.last_ms = 34_800;
+    short.bytes = 6_402_048;
+    short.file = 6_402_048;
+    short.complete = false;
+    short.why = "12.4 s of it are missing".into();
+    let mut rising = whole.clone();
+    rising.duration_ms = None;
+    rising.complete = false;
+    let rows = vec![
+        Entry {
+            url: "http://media.example.org/clips/holiday-clip.flv".into(),
+            name: "holiday-clip.flv".into(),
+            path: PathBuf::from("Downloads").join("FLV").join("holiday-clip.flv"),
+            bytes: 14_268_416,
+            at: "20:14:02".into(),
+            report: Some(whole),
+            state: State::Saved,
+            note: String::new(),
+        },
+        Entry {
+            url: "http://media.example.org/live/concert.flv".into(),
+            name: "concert.flv".into(),
+            path: PathBuf::from("Downloads").join("FLV").join("concert.flv"),
+            bytes: 6_402_048,
+            at: "20:12:47".into(),
+            report: Some(short),
+            state: State::Broken,
+            note: String::new(),
+        },
+        Entry {
+            url: "http://media.example.org/news/interview.flv".into(),
+            name: "interview.flv".into(),
+            path: PathBuf::from("Downloads").join("FLV").join("interview.flv"),
+            bytes: 1_048_576,
+            at: "20:16:31".into(),
+            report: Some(rising),
+            state: State::Catching,
+            note: String::new(),
+        },
+    ];
+    let mut video = Video::default();
+    video.picked = Some(0);
+    video.sample = Some(rows);
+    video.note = tf("{} videos caught, {} https pages passed through", &[&3, &1]);
+    Kind::Video(Box::new(video))
+}
+
 /// Draws all open dialogs; each returns whether it stays open.
 pub fn show(app: &mut App, ctx: &egui::Context) {
     let mut dialogs = std::mem::take(&mut app.dialogs);
@@ -367,6 +453,7 @@ fn one(app: &mut App, ctx: &egui::Context, d: &mut Dialog, top: bool) -> bool {
         Kind::Batch { url, letters, from, to, size } => batch_dialog(app, ctx, id, top, url, letters, from, to, size),
         Kind::Links { rows } => links(app, ctx, id, top, rows),
         Kind::Grabber(g) => grabber(app, ctx, id, top, g),
+        Kind::Video(v) => video(app, ctx, id, top, v),
         Kind::Speed { kb, at_startup } => {
             // Dialog 332.
             let (open, done) = dialog(ctx, id, top, t("Speed Limiter settings"), 302.0, 89.0, |f| {
@@ -1690,4 +1777,166 @@ fn links(app: &mut App, ctx: &egui::Context, id: u64, top: bool, rows: &mut [(bo
         app.add_many(rows.iter().filter(|r| r.0).map(|r| r.1.clone()).collect());
     }
     open && done.flatten().is_none()
+}
+
+/// Catches video a browser plays: the proxy, and what it has kept so far.
+fn video(app: &mut App, ctx: &egui::Context, id: u64, top: bool, v: &mut Video) -> bool {
+    // The list lives in the app, so it survives this window being closed.
+    let running = app.catch.as_ref().is_some_and(|s| s.running());
+    let address = app.catch.as_ref().map(|s| s.address()).unwrap_or_default();
+    let folder = app.catch.as_ref().map(|s| s.folder.clone());
+    let rows = match &v.sample {
+        Some(rows) => rows.clone(),
+        None => app.catch.as_ref().map(|s| s.entries()).unwrap_or_default(),
+    };
+    let (caught, sealed) = app.catch.as_ref().map(|s| s.counts()).unwrap_or((0, 0));
+    if v.picked.is_some_and(|p| p >= rows.len()) {
+        v.picked = None;
+    }
+
+    let mut start = false;
+    let mut stop = false;
+    let mut copy = false;
+    let mut open_folder = false;
+    let mut open_file = false;
+    let mut again: Option<String> = None;
+    let mut pick: Option<usize> = None;
+
+    let (open, done) = dialog(ctx, id, top, t("Catch video and FLV"), 520.0, 250.0, |f| {
+        if running {
+            if f.button(7.0, 4.0, 90.0, 15.0, t("Stop catching")) {
+                stop = true;
+            }
+            f.colored(103.0, 4.0, 168.0, 15.0, &address, pal().text);
+            if f.button(278.0, 4.0, 58.0, 15.0, t("Copy")) {
+                copy = true;
+            }
+        } else {
+            if f.button(7.0, 4.0, 90.0, 15.0, t("Start catching")) {
+                start = true;
+            }
+            f.colored(103.0, 4.0, 168.0, 15.0, t("Not listening"), pal().weak);
+        }
+        f.text(7.0, 21.0, 506.0, 12.0, t("Set this address as the browser's proxy to keep the video it plays"));
+
+        f.boxed(7.0, 35.0, 506.0, 166.0, |ui| {
+            if rows.is_empty() {
+                f_note(ui, t("Nothing caught yet"));
+                return;
+            }
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, 21.0, rows.len(), |ui, range| {
+                for at in range {
+                    let e = &rows[at];
+                    ui.horizontal(|ui| {
+                        ui.set_height(21.0);
+                        let chosen = v.picked == Some(at);
+                        let (dot, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+                        icons::file(ui.painter(), dot, "video");
+                        let (r, response) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::click());
+                        if chosen {
+                            ui.painter().rect_filled(r, 2.0, pal().select_soft);
+                        }
+                        if response.clicked() {
+                            pick = Some(at);
+                        }
+                        let name_end = r.left() + r.width() * 0.30;
+                        let about_end = r.left() + r.width() * 0.66;
+                        let size_end = r.left() + r.width() * 0.80;
+                        let span = |from: f32, to: f32| Rect::from_min_max(pos2(from, r.top()), pos2(to, r.bottom()));
+                        line(ui.painter(), span(r.left(), name_end - 6.0), &e.name, 12.5, pal().text, Align::Min);
+                        line(ui.painter(), span(name_end, about_end - 6.0), &e.about(), 12.0, pal().weak, Align::Min);
+                        let size = if e.bytes > 0 { size_text(e.bytes) } else { String::new() };
+                        line(ui.painter(), span(about_end, size_end - 6.0), &size, 12.0, pal().weak, Align::Min);
+                        let (word, color) = match e.state {
+                            crate::capture::State::Catching => (t("Catching..."), pal().weak),
+                            crate::capture::State::Saved => (t("Whole"), pal().good),
+                            crate::capture::State::Broken => (t("Incomplete"), pal().bad),
+                        };
+                        line(ui.painter(), span(size_end, r.right()), word, 12.0, color, Align::Min);
+                    });
+                }
+            });
+        });
+
+        let note = if !v.note.is_empty() {
+            v.note.clone()
+        } else if running {
+            tf("{} videos caught, {} https pages passed through", &[&caught, &sealed])
+        } else {
+            String::new()
+        };
+        f.colored(7.0, 205.0, 380.0, 12.0, &note, pal().weak);
+
+        if f.button(7.0, 226.0, 88.0, 15.0, t("Open folder")) {
+            open_folder = true;
+        }
+        let picked = v.picked.and_then(|p| rows.get(p));
+        if f.button_if(picked.is_some(), 99.0, 226.0, 48.0, 15.0, t("Open")) {
+            open_file = true;
+        }
+        if f.button_if(picked.is_some(), 151.0, 226.0, 122.0, 15.0, t("Add to the list")) {
+            again = picked.map(|e| e.url.clone());
+        }
+        if f.button(453.0, 226.0, 60.0, 15.0, t("Close")) {
+            return Some(false);
+        }
+        None::<bool>
+    });
+
+    if let Some(at) = pick {
+        v.picked = Some(at);
+        v.note.clear();
+        if let Some(e) = rows.get(at) {
+            // A file with no length in it says why in the line below the list.
+            let mut parts = vec![e.at.clone()];
+            if let Some(r) = &e.report {
+                parts.push(r.container());
+            }
+            if !e.about().is_empty() {
+                parts.push(e.about());
+            }
+            if e.state == crate::capture::State::Broken && !e.note.is_empty() {
+                parts.push(crate::lang::error(&e.note));
+            }
+            v.note = parts.join("  ·  ");
+        }
+    }
+    if start && !app.preview {
+        match app.catch_start() {
+            Ok(port) => v.note = tf("Listening on 127.0.0.1:{}", &[&port]),
+            Err(e) => v.note = e,
+        }
+    }
+    if stop {
+        app.catch_stop();
+        v.note = t("Catching is off").to_string();
+    }
+    if copy {
+        app.copy_text(&address);
+        v.note = t("The proxy address was copied").to_string();
+    }
+    if open_folder {
+        if let Some(folder) = &folder {
+            open_path(folder);
+        }
+    }
+    if open_file {
+        if let Some(e) = v.picked.and_then(|p| rows.get(p)) {
+            open_path(&e.path);
+        }
+    }
+    if let Some(url) = again {
+        app.add_many(vec![url]);
+    }
+    // The list changes while a video arrives, so keep drawing.
+    if running {
+        ctx.request_repaint_after(std::time::Duration::from_millis(400));
+    }
+    open && done.flatten() != Some(false)
+}
+
+/// A single line in the middle of an empty list.
+fn f_note(ui: &mut Ui, text: &str) {
+    ui.add_space(60.0);
+    centered(ui, text);
 }

@@ -183,3 +183,26 @@ fn a_person_downloads_pauses_resumes_and_uses_the_queue() {
     assert!(Settings::load().queues.iter().any(|q| q.name == "Night"));
     let _ = std::fs::remove_dir_all(folder.parent().unwrap());
 }
+
+#[test]
+fn a_person_turns_catching_on_and_off() {
+    let (mut h, _folder) = start("catch");
+    // Through the menu, the way the person finds it.
+    h.click("Tasks");
+    h.click("Catch video and FLV...");
+    h.frame(vec![]);
+    assert!(matches!(h.app.dialogs.last().unwrap().kind, Kind::Video(_)));
+
+    // Nothing is listening until the person asks for it.
+    h.click("Start catching");
+    let port = {
+        let sniffer = h.app.catch.as_ref().expect("the proxy is listening");
+        assert!(sniffer.running());
+        sniffer.port
+    };
+    assert!(port > 0, "a port is chosen");
+
+    h.frame(vec![]);
+    h.click("Stop catching");
+    assert!(h.app.catch.is_none(), "stopping drops the listener");
+}

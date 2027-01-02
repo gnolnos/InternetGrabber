@@ -192,7 +192,14 @@ fn register(browser: Browser, file: &Path, _text: &[u8]) {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::System::Registry::{RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ};
     let roots: &[&str] = match browser {
-        Browser::Chromium => &["Google\\Chrome", "Microsoft\\Edge", "Chromium"],
+        // Every Chromium-based browser keeps its own list of hosts.
+        Browser::Chromium => &[
+            "Google\\Chrome",
+            "Microsoft\\Edge",
+            "BraveSoftware\\Brave-Browser",
+            "Vivaldi",
+            "Chromium",
+        ],
         Browser::Firefox => &["Mozilla"],
     };
     let value: Vec<u16> = file.as_os_str().encode_wide().chain([0]).collect();
@@ -217,14 +224,26 @@ fn register(browser: Browser, _file: &Path, text: &[u8]) {
     let (Some(home), Some(config)) = (dirs::home_dir(), dirs::config_dir()) else { return };
     let mac = cfg!(target_os = "macos");
     let folders: Vec<(PathBuf, &str)> = match (browser, mac) {
-        (Browser::Chromium, true) => ["Google/Chrome", "Microsoft Edge", "Chromium", "BraveSoftware/Brave-Browser"]
-            .iter()
-            .map(|d| (config.join(d), "NativeMessagingHosts"))
-            .collect(),
-        (Browser::Chromium, false) => ["google-chrome", "microsoft-edge", "chromium", "BraveSoftware/Brave-Browser"]
-            .iter()
-            .map(|d| (config.join(d), "NativeMessagingHosts"))
-            .collect(),
+        (Browser::Chromium, true) => [
+            "Google/Chrome",
+            "Microsoft Edge",
+            "Chromium",
+            "BraveSoftware/Brave-Browser",
+            "Vivaldi",
+        ]
+        .iter()
+        .map(|d| (config.join(d), "NativeMessagingHosts"))
+        .collect(),
+        (Browser::Chromium, false) => [
+            "google-chrome",
+            "microsoft-edge",
+            "chromium",
+            "BraveSoftware/Brave-Browser",
+            "vivaldi",
+        ]
+        .iter()
+        .map(|d| (config.join(d), "NativeMessagingHosts"))
+        .collect(),
         (Browser::Firefox, true) => vec![(config.join("Mozilla"), "NativeMessagingHosts")],
         (Browser::Firefox, false) => vec![(home.join(".mozilla"), "native-messaging-hosts")],
     };
